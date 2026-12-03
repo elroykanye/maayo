@@ -29,6 +29,8 @@ export interface MaayoStore {
 }
 
 export interface ChannelAuthorizer {
+  /** Resolve the trusted identity allowed to author writes for this channel. */
+  resolveAuthorIdentityId?(req: Request, channel: string): string | null | Promise<string | null>;
   canPush(req: Request, channel: string): boolean | Promise<boolean>;
   canPull(req: Request, channel: string): boolean | Promise<boolean>;
 }

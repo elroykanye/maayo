@@ -1,6 +1,6 @@
 import type { Cursor, Mutation } from '@maayo/protocol';
 import type { Table } from 'dexie';
-import type { HistoryRow, LwwWinnerRow, MaayoDatabase } from './database';
+import type { CursorRow, HistoryRow, LwwWinnerRow, MaayoDatabase } from './database';
 import type { ApplyMutationHook, ApplyOutcome, ApplyResult } from './pull';
 import {
   applyPolicyMutation,
@@ -187,9 +187,7 @@ async function applyFoldedPage(
   }
   await persistRemoteHistory(db, page.channel, historyRows, options.remoteHistoryLimit);
   await db._cursors.put({
-    ...existingCursor,
-    channel: page.channel,
-    ...page.cursor,
+    ...updatedCursor(existingCursor, page, historyRows),
     lwwWinners: policyOptions ? existingCursor?.lwwWinners : lwwWinners,
   });
   return { applied, skipped };
@@ -300,8 +298,29 @@ async function applyCustomPage(
     if (winner) lwwWinners[key] = toStoredWinner(winner);
   }
   await persistRemoteHistory(db, page.channel, historyRows, options.remoteHistoryLimit);
-  await db._cursors.put({ ...existingCursor, channel: page.channel, ...page.cursor, lwwWinners });
+  await db._cursors.put({ ...updatedCursor(existingCursor, page, historyRows), lwwWinners });
   return { applied, skipped };
+}
+
+function updatedCursor(
+  existing: CursorRow | undefined,
+  page: MutationPage,
+  applied: HistoryRow[],
+): CursorRow {
+  const cursor = page.mutations.length === 0 && !page.cursor.lastMutationId && existing
+    ? { lastMutationId: existing.lastMutationId, lastReceivedAt: existing.lastReceivedAt }
+    : page.cursor;
+  return {
+    ...existing,
+    channel: page.channel,
+    ...cursor,
+    ...(existing?.checkpointRows && {
+      checkpointRows: [...new Set([
+        ...existing.checkpointRows,
+        ...applied.map(({ entityType, entityId }) => JSON.stringify([entityType, entityId])),
+      ])],
+    }),
+  };
 }
 
 async function applyDefaultOne(

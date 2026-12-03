@@ -47,6 +47,13 @@ export function maayoRouter(options: MaayoRouterOptions): Router {
         rejected.push({ id: mutation.id, reason: `unauthorized for channel ${mutation.channel}` });
         continue;
       }
+      if (authorizer) {
+        const author = await authorizer.resolveAuthorIdentityId?.(req, mutation.channel);
+        if (!author?.trim() || author !== mutation.authorIdentityId) {
+          rejected.push({ id: mutation.id, reason: 'author does not match authenticated identity', code: 'author_mismatch' });
+          continue;
+        }
+      }
       if (await store.existsById(mutation.id)) {
         accepted.push({ id: mutation.id, receivedAt: new Date().toISOString() });
         continue;

@@ -54,6 +54,136 @@ describe('SyncEngine.waitForIdle', () => {
 });
 
 describe('SyncEngine checkpoint sync', () => {
+  it('replaces a persisted checkpoint when the configured projection revision changes', async () => {
+    const oldCheckpoint = await checkpointEnvelope({
+      throughCursor: { lastMutationId: 'old-cursor', lastReceivedAt: '2026-09-01T00:00:00Z' },
+      rows: [{ entityType: 'Student', entityId: 'old', payload: { name: 'Old projection' } }],
+    });
+    const nextCheckpoint = await checkpointEnvelope({
+      projectionRevision: 'grants:v2',
+      rows: [{ entityType: 'Student', entityId: 'new', payload: { name: 'Current projection' } }],
+    });
+    const config = {
+      baseUrl: 'http://test', dbName: crypto.randomUUID(), channels: ['org:1'],
+      tables: { Student: 'id' },
+      checkpoint: {
+        projectionKey: 'role:teacher:v3', expectedProjectionRevision: 'grants:v1',
+        supportedSchemaVersion: '1', replaceEntityTypes: ['Student'],
+      },
+    };
+    let current = oldCheckpoint;
+    let checkpointAvailable = true;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) =>
+      new URL(String(input)).pathname === '/sync/checkpoint'
+        ? (checkpointAvailable ? jsonResponse(current) : jsonResponse({}, 404))
+        : jsonResponse({ mutations: [], cursor: { lastMutationId: null, lastReceivedAt: null }, hasMore: false })));
+    const first = new SyncEngine(config);
+    try {
+      await first.sync();
+      expect(await first.db.table('Student').get('old')).toBeDefined();
+      first.stop();
+      current = nextCheckpoint;
+      const second = new SyncEngine({
+        ...config, checkpoint: { ...config.checkpoint, expectedProjectionRevision: 'grants:v2' },
+      });
+      try {
+        checkpointAvailable = false;
+        await second.sync();
+        expect(second.status).toBe('error');
+        expect(await second.db.table('Student').toArray()).toEqual([]);
+        checkpointAvailable = true;
+        await second.sync();
+        expect(second.status).toBe('idle');
+        expect(await second.db.table('Student').toArray()).toEqual([{ id: 'new', name: 'Current projection' }]);
+        expect(await second.db._cursors.get('org:1')).toMatchObject({ checkpointProjectionRevision: 'grants:v2' });
+      } finally {
+        second.stop();
+      }
+    } finally {
+      first.stop();
+      vi.unstubAllGlobals();
+      await first.db.delete();
+    }
+  });
+
+  it('drains an active working set before completing its eviction', async () => {
+    const checkpoint = await checkpointEnvelope({
+      rows: [{ entityType: 'Student', entityId: 'student', payload: { name: 'Student' } }],
+    });
+    let markRequested!: () => void;
+    const requested = new Promise<void>((resolve) => { markRequested = resolve; });
+    let completeResponse!: (value: Response) => void;
+    const response = new Promise<Response>((resolve) => { completeResponse = resolve; });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (new URL(String(input)).pathname === '/sync/checkpoint') {
+        markRequested();
+        return response;
+      }
+      return jsonResponse({ mutations: [], cursor: { lastMutationId: null, lastReceivedAt: null }, hasMore: false });
+    }));
+    const engine = new SyncEngine({
+      baseUrl: 'http://test', dbName: crypto.randomUUID(), channels: [], tables: { Student: 'id' },
+      workingSets: [{
+        id: 'students', tenantId: 'school', channel: 'org:1', projectionKey: 'role:teacher:v3',
+        projectionRevision: 'grants:v1', schemaVersion: '1',
+      }],
+      checkpoint: {
+        projectionKey: 'role:teacher:v3', supportedSchemaVersion: '1', replaceEntityTypes: ['Student'],
+      },
+    });
+    try {
+      const sync = engine.sync();
+      await requested;
+      const eviction = engine.evict('students');
+      completeResponse(jsonResponse(checkpoint));
+      await eviction;
+      await sync;
+      expect(await engine.db.table('Student').count()).toBe(0);
+      expect(await engine.db._cursors.get('org:1')).toBeUndefined();
+    } finally {
+      engine.stop();
+      await engine.waitForIdle();
+      vi.unstubAllGlobals();
+      await engine.db.delete();
+    }
+  });
+
+  it('finishes with an error when the replacement checkpoint cannot resume replay', async () => {
+    const checkpoint = await checkpointEnvelope({});
+    let pulls = 0;
+    let checkpoints = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (new URL(String(input)).pathname === '/sync/checkpoint') {
+        checkpoints++;
+        return jsonResponse(checkpoint);
+      }
+      if (++pulls > 3) throw new Error('Unexpected extra pull');
+      if (pulls === 2) {
+        return jsonResponse({
+          mutations: [], cursor: { lastMutationId: 'page', lastReceivedAt: '2026-09-01T00:00:00Z' },
+          hasMore: true,
+        });
+      }
+      return jsonResponse({ code: 'CHECKPOINT_REQUIRED', channel: 'org:1' }, 409);
+    }));
+    const engine = new SyncEngine({
+      baseUrl: 'http://test', dbName: crypto.randomUUID(), channels: ['org:1'], tables: { Student: 'id' },
+      checkpoint: {
+        projectionKey: 'role:teacher:v3', supportedSchemaVersion: '1', replaceEntityTypes: ['Student'],
+      },
+    });
+    try {
+      await engine.db._cursors.put({ channel: 'org:1', lastMutationId: 'stale', lastReceivedAt: '2026-08-01T00:00:00Z' });
+      await engine.sync();
+      expect(engine.status).toBe('error');
+      expect({ pulls, checkpoints }).toEqual({ pulls: 3, checkpoints: 1 });
+    } finally {
+      engine.stop();
+      vi.unstubAllGlobals();
+      await engine.db.delete();
+    }
+  });
+
   it('installs a fresh checkpoint before tailing concurrent changes', async () => {
     const calls: string[] = [];
     const checkpoint = await checkpointEnvelope({

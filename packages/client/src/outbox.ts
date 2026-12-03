@@ -43,10 +43,18 @@ export async function pending(db: MaayoDatabase, limit?: number): Promise<Outbox
 }
 
 export async function markSynced(db: MaayoDatabase, ids: string[], receivedAt: string): Promise<void> {
-  await db._outbox.where('id').anyOf(ids).modify({ syncedAt: receivedAt });
-  const rows = await db._outbox.where('id').anyOf(ids).toArray();
-  await db._history.bulkPut(
-    rows.map((r) => ({
+  await markAccepted(db, ids.map((id) => ({ id, receivedAt })));
+}
+
+export async function markAccepted(
+  db: MaayoDatabase,
+  accepted: readonly { id: string; receivedAt: string }[],
+): Promise<void> {
+  const timestamps = new Map(accepted.map(({ id, receivedAt }) => [id, receivedAt]));
+  await db.transaction('rw', db._outbox, db._history, async () => {
+    const rows = await db._outbox.where('id').anyOf([...timestamps.keys()]).toArray();
+    await db._outbox.bulkPut(rows.map((row) => ({ ...row, syncedAt: timestamps.get(row.id)! })));
+    await db._history.bulkPut(rows.map((r) => ({
       id: r.id,
       channel: r.channel,
       entityType: r.entityType,
@@ -56,10 +64,10 @@ export async function markSynced(db: MaayoDatabase, ids: string[], receivedAt: s
       authorIdentityId: r.authorIdentityId,
       deviceId: r.deviceId,
       clientTs: r.clientTs,
-      receivedAt,
+      receivedAt: timestamps.get(r.id)!,
       source: 'local' as const,
-    })),
-  );
+    })));
+  });
 }
 
 /** Deletes outbox rows that have been synced. Safe to call periodically for cleanup. */

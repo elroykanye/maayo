@@ -10,6 +10,8 @@ import java.security.Principal
  * suitable for development; replace it in production.
  */
 interface ChannelAuthorizer {
+    /** Resolve the trusted domain identity allowed to author writes for this channel. */
+    fun resolveAuthorIdentityId(principal: Principal?, channel: String): String? = principal?.name
     fun canPush(principal: Principal?, channel: String): Boolean
     fun canPull(principal: Principal?, channel: String): Boolean
 }

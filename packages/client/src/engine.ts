@@ -1,7 +1,7 @@
 import type { BatchMutationsResponse, Mutation, RejectedMutation } from '@maayo/protocol';
 import type { MaayoDatabase, UserTableSchema, MigrationDef, HistoryRow, OutboxRow } from './database';
 import { openDatabase } from './database';
-import { pending, markSynced, purgeSynced, recordRejection } from './outbox';
+import { pending, markAccepted, purgeSynced, recordRejection } from './outbox';
 import {
   CheckpointRequiredError,
   pull,
@@ -133,6 +133,7 @@ export class SyncEngine {
   private _syncInFlight: Promise<void> | null = null;
   private _syncAbortController: AbortController | null = null;
   private _activeBudgetMs: number | undefined;
+  private readonly _evicting = new Set<string>();
 
   constructor(private readonly config: SyncConfig) {
     this.db = openDatabase(config.dbName, config.tables, config.migrations);
@@ -141,12 +142,22 @@ export class SyncEngine {
       evict: async (descriptor) => {
         const checkpoint = this.config.checkpoint;
         if (!checkpoint) throw new Error('Working-set eviction requires checkpoint configuration');
-        await evictCheckpointChannel(
-          this.db,
-          descriptor.channel,
-          checkpoint.replaceEntityTypes,
-          checkpoint.metaTable,
-        );
+        if (this.workingSets.all().some(({ descriptor: other }) =>
+          other.id !== descriptor.id && other.channel === descriptor.channel)) {
+          throw new Error(`Cannot evict channel ${descriptor.channel} while another working set references it`);
+        }
+        this._evicting.add(descriptor.channel);
+        try {
+          await this.waitForIdle();
+          await evictCheckpointChannel(
+            this.db,
+            descriptor.channel,
+            checkpoint.replaceEntityTypes,
+            checkpoint.metaTable,
+          );
+        } finally {
+          this._evicting.delete(descriptor.channel);
+        }
       },
       onChange: () => { if (this._started) void this.sync(); },
     });
@@ -239,11 +250,17 @@ export class SyncEngine {
    * Local unsynced outbox rows are untouched.
    */
   async resetCursors(channels?: string[]): Promise<void> {
-    if (!channels) {
-      await this.db._cursors.clear();
-      return;
-    }
-    await this.db._cursors.bulkDelete(channels);
+    await this.db.transaction('rw', this.db._cursors, async () => {
+      const rows = channels ? await this.db._cursors.bulkGet(channels) : await this.db._cursors.toArray();
+      for (const row of rows) {
+        if (!row) continue;
+        if (row.checkpointRows !== undefined) {
+          await this.db._cursors.update(row.channel, { lastMutationId: null, lastReceivedAt: null });
+        } else {
+          await this.db._cursors.delete(row.channel);
+        }
+      }
+    });
   }
 
   /**
@@ -273,7 +290,7 @@ export class SyncEngine {
       controller.abort(new DOMException(`Sync hard budget exceeded after ${hardBudgetMs}ms`, 'TimeoutError'));
     }, hardBudgetMs);
     this._syncAbortController = controller;
-    this._syncInFlight = this._runSync(controller.signal).finally(() => {
+    this._syncInFlight = Promise.resolve().then(() => this._runSync(controller.signal)).finally(() => {
       if (budgetTimer !== undefined) clearTimeout(budgetTimer);
       this._syncInFlight = null;
       if (this._syncAbortController === controller) this._syncAbortController = null;
@@ -283,9 +300,18 @@ export class SyncEngine {
   }
 
   private async _runSync(signal: AbortSignal): Promise<void> {
-    if (!navigator.onLine) { this._setStatus('offline'); return; }
-    this._setStatus('syncing');
     try {
+      signal.throwIfAborted();
+      if (this.config.checkpoint) {
+        const targets = this._pullTargets();
+        for (const { channel, descriptor } of targets) {
+          signal.throwIfAborted();
+          await this._checkpointIdentity(channel, descriptor);
+        }
+      }
+      signal.throwIfAborted();
+      if (!navigator.onLine) { this._setStatus('offline'); return; }
+      this._setStatus('syncing');
       await this._push(signal);
       await this._pullAll(signal);
       await purgeSynced(this.db);
@@ -353,9 +379,8 @@ export class SyncEngine {
 
       const handledIds = new Set<string>();
       if (data.accepted.length > 0) {
-        const firstReceivedAt = data.accepted[0].receivedAt;
         acceptedIds.forEach((id) => handledIds.add(id));
-        await markSynced(this.db, acceptedIds, firstReceivedAt);
+        await markAccepted(this.db, data.accepted);
       }
       // A 207 body can reject individual mutations. Ignoring them (the old
       // behaviour) re-POSTed every rejected row on every cycle forever, invisibly.
@@ -381,42 +406,50 @@ export class SyncEngine {
     }
   }
 
-  /**
-   * Pulls every channel concurrently — each channel's own pages must stay sequential (each
-   * page's `since` depends on the previous one's cursor), but different channels are
-   * independent, so running them one at a time serialized their full paginated histories for
-   * no reason. A caller with N channels (e.g. an admin with grants across many schools) was
-   * paying for N channels' worth of network round-trips back to back instead of overlapped.
-   */
-  private async _pullAll(signal: AbortSignal): Promise<void> {
-    const headers = await this._headers();
+  private _pullTargets(): { channel: string; descriptor?: WorkingSetDescriptor }[] {
     const dynamic = [...this.workingSets.active(), ...this.workingSets.prefetchable()];
     const targetMap = new Map<string, { channel: string; descriptor?: WorkingSetDescriptor }>();
     for (const target of [
       ...this.config.channels.map((channel) => ({ channel, descriptor: undefined })),
       ...dynamic.map((descriptor) => ({ channel: descriptor.channel, descriptor })),
     ]) targetMap.set(target.channel, target);
-    const targets = [...targetMap.values()];
-    await Promise.all(
+    return [...targetMap.values()].filter(({ channel }) => !this._evicting.has(channel));
+  }
+
+  /** Pages are sequential per channel. Join every channel before releasing the cycle. */
+  private async _pullAll(signal: AbortSignal): Promise<void> {
+    const headers = await this._headers();
+    const targets = this._pullTargets();
+    const results = await Promise.allSettled(
       targets.map(async ({ channel, descriptor }) => {
         await this._installCheckpointIfUseful(channel, headers, signal, 'fresh', descriptor);
         let hasMore = true;
-        while (hasMore) {
-          const result = await this._pullOnePage(channel, headers, signal, descriptor);
-          hasMore = result.hasMore;
+        let recovered = false;
+        while (hasMore && !this._evicting.has(channel)) {
+          try {
+            const result = await this._pullOnePage(channel, headers, signal);
+            hasMore = result.hasMore;
+          } catch (error) {
+            if (!(error instanceof CheckpointRequiredError) || error.channel !== channel
+              || !this.config.checkpoint || recovered || this._evicting.has(channel)) throw error;
+            recovered = true;
+            await this._installCheckpointIfUseful(channel, headers, signal, 'required', descriptor);
+          }
         }
         if (descriptor && this.workingSets.prefetchable().some((item) => item.id === descriptor.id)) {
           this.workingSets.pause(descriptor.id);
         }
       }),
     );
+    for (const result of results) {
+      if (result.status === 'rejected') throw result.reason;
+    }
   }
 
   private async _pullOnePage(
     channel: string,
     headers: Record<string, string>,
     signal: AbortSignal,
-    descriptor?: WorkingSetDescriptor,
   ): ReturnType<typeof pull> {
     const start = performance.now();
     this._emitTelemetry({ phase: 'pull', channel, status: 'start' });
@@ -443,10 +476,6 @@ export class SyncEngine {
       });
       return result;
     } catch (error) {
-      if (error instanceof CheckpointRequiredError && this.config.checkpoint) {
-        await this._installCheckpointIfUseful(channel, headers, signal, 'required', descriptor);
-        return this._pullOnePage(channel, headers, signal, descriptor);
-      }
       if (isStopCancellation(error, signal)) throw error;
       this._emitTelemetry({
         phase: 'pull',
@@ -468,35 +497,40 @@ export class SyncEngine {
     const config = this.config.checkpoint;
     if (!config) return;
     const existingCursor = await this.db._cursors.get(channel);
-    if (reason === 'fresh' && existingCursor?.lastMutationId) {
+    const identity = await this._checkpointIdentity(channel, descriptor);
+    if (!identity) return;
+    const { projectionKey, projectionRevision, projectionChanged } = identity;
+    if (reason === 'fresh' && existingCursor?.lastMutationId && !projectionChanged) {
       this._emitTelemetry({ phase: 'checkpoint', channel, status: 'skip' });
       return;
     }
 
-    const projectionKey = descriptor?.projectionKey ?? await this._checkpointProjectionKey(channel, config);
+    const requiresBody = reason === 'required' || projectionChanged;
     const url = new URL(`${this.config.baseUrl}/sync/checkpoint`);
     url.searchParams.set('channel', channel);
-    const etag = reason === 'required'
+    const etag = requiresBody
       ? undefined
       : await this._checkpointEtag(channel, projectionKey, config);
     const start = performance.now();
     this._emitTelemetry({ phase: 'checkpoint', channel, status: 'start' });
+    const checkpointHeaders = new Headers({
+      Accept: 'application/json',
+      'Accept-Encoding': 'br, gzip',
+      ...(etag ? { 'If-None-Match': etag } : {}),
+      ...headers,
+    });
+    if (requiresBody) checkpointHeaders.delete('If-None-Match');
     const envelope = await fetchWithTimeout(url, {
-      headers: {
-        Accept: 'application/json',
-        'Accept-Encoding': 'br, gzip',
-        ...(etag ? { 'If-None-Match': etag } : {}),
-        ...headers,
-      },
+      headers: checkpointHeaders,
       signal,
     }, async (response) => {
       if (response.status === 304) {
-        if (reason === 'required') {
+        if (requiresBody) {
           throw new SyncHttpError('pull', 304, 'forced checkpoint recovery requires a response body');
         }
         return null;
       }
-      if (response.status === 404 && reason === 'fresh') return null;
+      if (response.status === 404 && !requiresBody) return null;
       if (!response.ok) throw new SyncHttpError('pull', response.status, response.statusText);
       const transferStart = performance.now();
       const bytes = new Uint8Array(await response.arrayBuffer());
@@ -531,7 +565,7 @@ export class SyncEngine {
       ...config,
       expectedChannel: channel,
       expectedProjectionKey: projectionKey,
-      expectedProjectionRevision: descriptor?.projectionRevision ?? config.expectedProjectionRevision,
+      expectedProjectionRevision: projectionRevision,
       supportedProtocolVersion: CHECKPOINT_PROTOCOL_VERSION,
     });
     signal.throwIfAborted();
@@ -554,6 +588,9 @@ export class SyncEngine {
   }
 
   private assertCompatibleWorkingSet(descriptor: WorkingSetDescriptor): void {
+    if (this._evicting.has(descriptor.channel)) {
+      throw new Error(`Working set channel ${descriptor.channel} is being evicted`);
+    }
     if (this.config.channels.includes(descriptor.channel)) {
       throw new Error(`Working set channel ${descriptor.channel} is already configured as a legacy static channel`);
     }
@@ -564,6 +601,22 @@ export class SyncEngine {
         || entry.descriptor.projectionKey !== descriptor.projectionKey
         || entry.descriptor.projectionRevision !== descriptor.projectionRevision));
     if (conflict) throw new Error(`Working set channel ${descriptor.channel} has a conflicting projection identity`);
+  }
+
+  private async _checkpointIdentity(channel: string, descriptor?: WorkingSetDescriptor) {
+    const config = this.config.checkpoint;
+    if (!config) return undefined;
+    const projectionKey = descriptor?.projectionKey ?? await this._checkpointProjectionKey(channel, config);
+    const projectionRevision = descriptor?.projectionRevision ?? config.expectedProjectionRevision;
+    const cursor = await this.db._cursors.get(channel);
+    const projectionChanged = cursor?.checkpointProjectionKey !== undefined
+      && (cursor.checkpointProjectionKey !== projectionKey
+        || (projectionRevision !== undefined && cursor.checkpointProjectionRevision !== projectionRevision));
+    if (projectionChanged && cursor.checkpointRows
+      && (cursor.checkpointRows.length || cursor.lastMutationId)) {
+      await evictCheckpointChannel(this.db, channel, config.replaceEntityTypes, config.metaTable, true);
+    }
+    return { projectionKey, projectionRevision, projectionChanged };
   }
 
   private async _checkpointProjectionKey(channel: string, config: CheckpointSyncConfig): Promise<string> {
