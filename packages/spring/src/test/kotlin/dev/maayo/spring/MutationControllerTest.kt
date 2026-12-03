@@ -6,9 +6,45 @@ import dev.maayo.spring.api.MutationController
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Test
+import java.security.Principal
 import java.time.Instant
 
 class MutationControllerTest {
+    @Test
+    fun `authenticated writer can record a mutation under their own identity`() {
+        val row = mutation("01HTEST0000000000000000020")
+        val repository = recordingRepository(mutableListOf())
+        val controller = MutationController(repository, PermitAllChannelAuthorizer())
+        val response = controller.push(BatchMutationsRequest(listOf(row)), Principal { "user-1" })
+        assertEquals(listOf(row.id), response.accepted.map { it.id })
+        assertEquals(0, response.rejected.size)
+    }
+
+    @Test
+    fun `authorized channel write requires a resolved domain identity`() {
+        val saved = mutableListOf<Mutation>()
+        val authorizer = object : ChannelAuthorizer {
+            override fun canPush(principal: Principal?, channel: String) = true
+            override fun canPull(principal: Principal?, channel: String) = true
+            override fun resolveAuthorIdentityId(principal: Principal?, channel: String): String? = null
+        }
+        val controller = MutationController(recordingRepository(saved), authorizer)
+        val row = mutation("01HTEST0000000000000000019")
+        val response = controller.push(BatchMutationsRequest(listOf(row)), Principal { "user-1" })
+        assertEquals(0, response.accepted.size)
+        assertEquals("author_mismatch", response.rejected.single().code)
+        assertEquals(0, saved.size)
+    }
+
+    private fun recordingRepository(saved: MutableList<Mutation>) = object : MaayoRepository {
+        override fun existsById(id: String) = saved.any { it.id == id }
+        override fun saveAll(mutations: List<Mutation>): List<SavedMutation> {
+            saved += mutations
+            return mutations.map { SavedMutation(it, Instant.EPOCH) }
+        }
+        override fun findChanges(channel: String, since: Instant?, limit: Int) = emptyList<SavedMutation>()
+    }
+
     @Test
     fun `concurrent duplicate recovery still saves unrelated rows`() {
         val raced = mutation("01HTEST0000000000000000021")

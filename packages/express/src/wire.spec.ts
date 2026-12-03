@@ -1,5 +1,5 @@
 import express from 'express';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DuplicateMutationError, type BatchMutationsResponse, type ChangesResponse, type Mutation } from '@maayo/protocol';
 import type { ChannelAuthorizer, MaayoStore, SavedMutation } from './interfaces';
 import { maayoRouter } from './router';
@@ -27,6 +27,30 @@ describe('maayoRouter HTTP boundary', () => {
     });
     expect(store.saveCalls).toBe(0);
     expect(store.persisted.size).toBe(0);
+  });
+
+  it('accepts authorized writes after resolving their trusted author', async () => {
+    const store = new ConcurrentUniqueStore();
+    const resolveAuthorIdentityId = vi.fn(() => 'user-1');
+    const baseUrl = await startServer(store, {
+      canPush: () => true, canPull: () => true, resolveAuthorIdentityId,
+    });
+    const mutation = makeMutation('01ABCDEFGHJKMNPQRSTVWXYZA0');
+    const response = await postMutations(baseUrl, [mutation]);
+    expect(resolveAuthorIdentityId).toHaveBeenCalledWith(expect.anything(), mutation.channel);
+    expect(response.body.accepted.map(({ id }) => id)).toEqual([mutation.id]);
+    expect(store.persisted.get(mutation.id)?.mutation.authorIdentityId).toBe('user-1');
+  });
+
+  it('requires trusted attribution when a channel authorizer allows a write', async () => {
+    const store = new ConcurrentUniqueStore();
+    const baseUrl = await startServer(store, { canPush: () => true, canPull: () => true });
+    const mutation = makeMutation('01ABCDEFGHJKMNPQRSTVWXYZA0');
+    const response = await postMutations(baseUrl, [mutation]);
+    expect(response.body).toMatchObject({
+      accepted: [], rejected: [{ id: mutation.id, code: 'author_mismatch' }],
+    });
+    expect(store.saveCalls).toBe(0);
   });
 
   it('acknowledges simultaneous duplicate HTTP requests and preserves unrelated rows', async () => {

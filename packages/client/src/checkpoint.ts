@@ -228,12 +228,8 @@ export async function evictCheckpointChannel(
   channel: string,
   replaceEntityTypes: readonly string[],
   metaTableName?: string,
+  retainProjection = false,
 ): Promise<void> {
-  const cursor = await db._cursors.get(channel);
-  if (!cursor) return;
-  if (cursor.checkpointRows === undefined) {
-    throw new Error(`Cannot safely evict untracked channel ${channel}`);
-  }
   const tables = new Map<string, Table<Record<string, unknown>, string>>();
   for (const entityType of replaceEntityTypes) tables.set(entityType, db.table(entityType));
   const metaTable = metaTableName
@@ -242,23 +238,54 @@ export async function evictCheckpointChannel(
   const transactionTables: Table[] = [db._cursors, db._history, ...tables.values()];
   if (metaTable) transactionTables.push(metaTable);
   await db.transaction('rw', transactionTables, async () => {
+    const cursor = await db._cursors.get(channel);
+    if (!cursor) return;
+    if (cursor.checkpointRows === undefined) {
+      throw new Error(`Cannot safely evict untracked channel ${channel}`);
+    }
     const otherCursors = (await db._cursors.toArray()).filter((item) => item.channel !== channel);
-    const protectedRows = new Set(otherCursors.flatMap((item) => item.checkpointRows ?? []));
-    await deleteOwnedRows(tables, cursor.checkpointRows ?? [], new Set(replaceEntityTypes), protectedRows);
+    const remoteHistory = (await db._history.toArray()).filter((row) => row.source === 'remote');
+    const ownedRows = evictionKeys(cursor, remoteHistory);
+    const protectedRows = new Set(otherCursors.flatMap((item) => evictionKeys(item, remoteHistory)));
+    await deleteOwnedRows(tables, ownedRows, new Set(replaceEntityTypes), protectedRows);
     if (metaTable) {
-      const metaKeys = (cursor.checkpointRows ?? [])
+      const metaKeys = ownedRows
         .filter((key) => !protectedRows.has(key))
         .map(parseCheckpointEntityKey)
         .filter(([entityType]) => replaceEntityTypes.includes(entityType))
         .map(([entityType, entityId]) => `${entityType}:${entityId}`);
       if (metaKeys.length > 0) await metaTable.bulkDelete(metaKeys);
     }
-    const remoteHistoryIds = (await db._history.toArray())
-      .filter((row) => row.source === 'remote' && row.channel === channel)
+    const remoteHistoryIds = remoteHistory
+      .filter((row) => row.channel === channel)
       .map((row) => row.id);
     if (remoteHistoryIds.length > 0) await db._history.bulkDelete(remoteHistoryIds);
-    await db._cursors.delete(channel);
+    if (retainProjection) {
+      await db._cursors.put({
+        channel,
+        lastMutationId: null,
+        lastReceivedAt: null,
+        checkpointRows: [],
+        checkpointProjectionKey: cursor.checkpointProjectionKey,
+        checkpointProjectionRevision: cursor.checkpointProjectionRevision,
+      });
+    } else {
+      await db._cursors.delete(channel);
+    }
   });
+}
+
+function evictionKeys(cursor: CursorRow, history: readonly HistoryRow[]): string[] {
+  const keys = new Set(cursor.checkpointRows);
+  // Older clients did not add tail-created rows to checkpointRows.
+  for (const key of Object.keys(cursor.lwwWinners ?? {})) {
+    const delimiter = key.indexOf('\u0000');
+    if (delimiter !== -1) keys.add(checkpointEntityKey(key.slice(0, delimiter), key.slice(delimiter + 1)));
+  }
+  for (const row of history) {
+    if (row.channel === cursor.channel) keys.add(checkpointEntityKey(row.entityType, row.entityId));
+  }
+  return [...keys];
 }
 
 async function validateCheckpoint(

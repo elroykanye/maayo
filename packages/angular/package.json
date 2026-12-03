@@ -43,6 +43,7 @@
     "rxjs": ">=7.0.0"
   },
   "devDependencies": {
+    "@angular/core": "21.2.27",
     "dexie": "^4.4.3",
     "typescript": "~5.8.3",
     "vitest": "^4.0.9"
