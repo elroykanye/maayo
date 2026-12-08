@@ -4,6 +4,29 @@ import { SyncEngine } from '../engine';
 import { enqueue } from '../outbox';
 
 describe('SyncEngine bounded outbox draining', () => {
+  it('keeps each accepted mutation’s server timestamp', async () => {
+    const engine = new SyncEngine({
+      baseUrl: 'http://test', dbName: crypto.randomUUID(), channels: [],
+    });
+    const rows = await Promise.all(['one', 'two'].map((entityId) => enqueue(engine.db, {
+      channel: 'org:1', entityType: 'Student', entityId, op: 'CREATE',
+      payload: { entityId }, authorIdentityId: 'user-1',
+    })));
+    const accepted = rows.map(({ id }, index) => ({
+      id, receivedAt: new Date(1000 + index).toISOString(),
+    }));
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ accepted, rejected: [] })));
+    try {
+      await engine.sync();
+      expect(await engine.db._history.bulkGet(rows.map(({ id }) => id)))
+        .toMatchObject(accepted);
+    } finally {
+      vi.unstubAllGlobals();
+      engine.stop();
+      await engine.db.delete();
+    }
+  });
+
   it('drains a backlog in 2, 2, 1 batches without resending rows', async () => {
     const engine = new SyncEngine({
       baseUrl: 'http://test',

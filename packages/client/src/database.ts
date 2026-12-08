@@ -36,8 +36,39 @@ export interface CursorRow {
   /** Projection identity associated with checkpointRows. */
   checkpointProjectionKey?: string;
   checkpointProjectionRevision?: string;
+  retiredCheckpointProjections?: { key: string; revision?: string }[];
+  checkpointOwnershipComplete?: boolean;
+  checkpointRequired?: boolean;
+  replicaGeneration?: string;
+  workingSetGeneration?: string;
   /** Compact LWW winners survive bounded audit-history eviction. */
   lwwWinners?: Record<string, LwwWinnerRow>;
+}
+
+export type ReplicaGeneration = Pick<CursorRow, 'replicaGeneration' | 'workingSetGeneration'>;
+
+export class ReplicaChangedError extends Error {}
+
+export function isRetiredProjection(cursor: CursorRow | undefined, key: string, revision?: string): boolean {
+  return cursor?.retiredCheckpointProjections?.some((previous) =>
+    previous.key === key && (revision === undefined || previous.revision === revision)
+  ) ?? false;
+}
+
+export async function readReplicaGeneration(db: MaayoDatabase, channel: string): Promise<ReplicaGeneration> {
+  const cursor = await db._cursors.get(channel);
+  return {
+    replicaGeneration: cursor?.replicaGeneration,
+    workingSetGeneration: cursor?.workingSetGeneration,
+  };
+}
+
+/** Check inside the write transaction, so a replica reset cannot race a remote response. */
+export function assertReplicaGeneration(cursor: CursorRow | undefined, expected?: ReplicaGeneration): void {
+  if (cursor?.workingSetGeneration !== expected?.workingSetGeneration
+    || (expected && cursor?.replicaGeneration !== expected.replicaGeneration)) {
+    throw new ReplicaChangedError('Replica changed during sync');
+  }
 }
 
 export interface LwwWinnerRow {

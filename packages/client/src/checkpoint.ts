@@ -6,7 +6,10 @@ import type {
   Mutation,
 } from '@maayo/protocol';
 import type { Table } from 'dexie';
-import type { CursorRow, HistoryRow, LwwWinnerRow, MaayoDatabase } from './database';
+import {
+  assertReplicaGeneration, isRetiredProjection, readReplicaGeneration, ReplicaChangedError, type CursorRow, type HistoryRow,
+  type LwwWinnerRow, type MaayoDatabase, type ReplicaGeneration,
+} from './database';
 
 export const CHECKPOINT_PROTOCOL_VERSION = 1 as const;
 
@@ -17,6 +20,8 @@ export type CheckpointEnvelope = ProtocolCheckpointEnvelope & {
 };
 
 export interface CheckpointInstallOptions {
+  /** @internal */
+  expectedGeneration?: ReplicaGeneration;
   expectedChannel: string;
   expectedProjectionKey: string;
   expectedProjectionRevision?: string;
@@ -70,12 +75,13 @@ export async function installCheckpoint(
   envelope: CheckpointEnvelope,
   options: CheckpointInstallOptions,
 ): Promise<void> {
+  const expectedGeneration = options.expectedGeneration ?? await readReplicaGeneration(db, options.expectedChannel);
   await validateCheckpoint(envelope, options);
 
   await installCheckpointChunksCore(db, envelope, [{
     rows: envelope.rows,
     mergeMetadata: envelope.mergeMetadata,
-  }], options, envelope.remoteHistory);
+  }], { ...options, expectedGeneration }, envelope.remoteHistory);
 }
 
 /**
@@ -137,6 +143,17 @@ async function installCheckpointChunksCore(
   const commitStarted = nowMs();
   await db.transaction('rw', transactionTables, async () => {
     const currentCursor = await db._cursors.get(header.channel);
+    assertReplicaGeneration(currentCursor, options.expectedGeneration);
+    if (isRetiredProjection(currentCursor, header.projectionKey, header.projectionRevision)) {
+      throw new ReplicaChangedError('Checkpoint projection was retired');
+    }
+    if (currentCursor?.checkpointRequired) {
+      validateCheckpointHeader(header, {
+        ...options,
+        expectedProjectionKey: currentCursor.checkpointProjectionKey ?? options.expectedProjectionKey,
+        expectedProjectionRevision: currentCursor.checkpointProjectionRevision,
+      });
+    }
     const otherCursors = (await db._cursors.toArray()).filter((cursor) => cursor.channel !== header.channel);
     await assertTrackedChannelIsolation(
       currentCursor, otherCursors, replaceEntityTypes, tables, chunks,
@@ -210,6 +227,10 @@ async function installCheckpointChunksCore(
       checkpointRows: [...retainedOwnedRows, ...incomingOwnedRows],
       checkpointProjectionKey: header.projectionKey,
       checkpointProjectionRevision: header.projectionRevision,
+      retiredCheckpointProjections: currentCursor?.retiredCheckpointProjections,
+      checkpointOwnershipComplete: clearWholeTables || currentCursor?.checkpointOwnershipComplete,
+      workingSetGeneration: currentCursor?.workingSetGeneration,
+      replicaGeneration: currentCursor?.replicaGeneration,
       lwwWinners,
     });
     metrics.push({ phase: 'cursor', durationMs: nowMs() - phaseStarted });
@@ -222,18 +243,14 @@ function nowMs(): number {
   return globalThis.performance?.now() ?? Date.now();
 }
 
-/** Remove one checkpoint-backed working set without touching shared rows or local outbox state. */
+/** Remove a working set or reset a changed authorization projection, preserving the local outbox. */
 export async function evictCheckpointChannel(
   db: MaayoDatabase,
   channel: string,
   replaceEntityTypes: readonly string[],
   metaTableName?: string,
+  projectionChange?: { key: string; revision?: string; generation: ReplicaGeneration },
 ): Promise<void> {
-  const cursor = await db._cursors.get(channel);
-  if (!cursor) return;
-  if (cursor.checkpointRows === undefined) {
-    throw new Error(`Cannot safely evict untracked channel ${channel}`);
-  }
   const tables = new Map<string, Table<Record<string, unknown>, string>>();
   for (const entityType of replaceEntityTypes) tables.set(entityType, db.table(entityType));
   const metaTable = metaTableName
@@ -242,23 +259,85 @@ export async function evictCheckpointChannel(
   const transactionTables: Table[] = [db._cursors, db._history, ...tables.values()];
   if (metaTable) transactionTables.push(metaTable);
   await db.transaction('rw', transactionTables, async () => {
-    const otherCursors = (await db._cursors.toArray()).filter((item) => item.channel !== channel);
-    const protectedRows = new Set(otherCursors.flatMap((item) => item.checkpointRows ?? []));
-    await deleteOwnedRows(tables, cursor.checkpointRows ?? [], new Set(replaceEntityTypes), protectedRows);
-    if (metaTable) {
-      const metaKeys = (cursor.checkpointRows ?? [])
-        .filter((key) => !protectedRows.has(key))
-        .map(parseCheckpointEntityKey)
-        .filter(([entityType]) => replaceEntityTypes.includes(entityType))
-        .map(([entityType, entityId]) => `${entityType}:${entityId}`);
-      if (metaKeys.length > 0) await metaTable.bulkDelete(metaKeys);
+    const cursor = await db._cursors.get(channel);
+    if (projectionChange) {
+      assertReplicaGeneration(cursor, projectionChange.generation);
+      if (isRetiredProjection(cursor, projectionChange.key, projectionChange.revision)) {
+        throw new ReplicaChangedError('Checkpoint projection was retired');
+      }
     }
-    const remoteHistoryIds = (await db._history.toArray())
-      .filter((row) => row.source === 'remote' && row.channel === channel)
-      .map((row) => row.id);
-    if (remoteHistoryIds.length > 0) await db._history.bulkDelete(remoteHistoryIds);
-    await db._cursors.delete(channel);
+    const otherCursors = (await db._cursors.toArray()).filter((item) => item.channel !== channel);
+    const remoteHistory = await db._history.filter((row) => row.source === 'remote').toArray();
+    const replicaGeneration = crypto.randomUUID();
+    const rebuild = projectionChange !== undefined || (cursor !== undefined && !cursor.checkpointOwnershipComplete
+      && (hasMaterializedState(cursor) || cursor.checkpointProjectionKey !== undefined))
+      || otherCursors.some((row) => !row.checkpointOwnershipComplete
+        && (hasMaterializedState(row) || row.checkpointProjectionKey !== undefined));
+    if (rebuild) {
+      // A shared row can contain a value written by the prior projection. Legacy
+      // ownership and bounded history can also miss rows entirely.
+      for (const table of tables.values()) await table.clear();
+      await metaTable?.clear();
+      await db._history.bulkDelete(remoteHistory.map((row) => row.id));
+      await db._cursors.bulkPut(otherCursors.map((row) => ({
+        ...row,
+        lastMutationId: null,
+        lastReceivedAt: null,
+        checkpointRows: [],
+        checkpointOwnershipComplete: true,
+        lwwWinners: undefined,
+        replicaGeneration,
+      })));
+    } else if (cursor) {
+      const ownedRows = evictionKeys(cursor, remoteHistory);
+      const protectedRows = new Set(otherCursors.flatMap((item) => evictionKeys(item, remoteHistory)));
+      await deleteOwnedRows(tables, ownedRows, new Set(replaceEntityTypes), protectedRows);
+      if (metaTable) {
+        const metaKeys = ownedRows
+          .filter((key) => !protectedRows.has(key))
+          .map(parseCheckpointEntityKey)
+          .filter(([entityType]) => tables.has(entityType))
+          .map(([entityType, entityId]) => `${entityType}:${entityId}`);
+        if (metaKeys.length > 0) await metaTable.bulkDelete(metaKeys);
+      }
+      const remoteHistoryIds = remoteHistory
+        .filter((row) => row.channel === channel)
+        .map((row) => row.id);
+      if (remoteHistoryIds.length > 0) await db._history.bulkDelete(remoteHistoryIds);
+    }
+    const retiredCheckpointProjections = [...(cursor?.retiredCheckpointProjections ?? [])];
+    if (projectionChange && cursor?.checkpointProjectionKey !== undefined) {
+      retiredCheckpointProjections.push({
+        key: cursor.checkpointProjectionKey, revision: cursor.checkpointProjectionRevision,
+      });
+    }
+    await db._cursors.put({
+      channel,
+      lastMutationId: null,
+      lastReceivedAt: null,
+      checkpointRows: [],
+      checkpointProjectionKey: projectionChange ? projectionChange.key : cursor?.checkpointProjectionKey,
+      checkpointProjectionRevision: projectionChange ? projectionChange.revision : cursor?.checkpointProjectionRevision,
+      retiredCheckpointProjections,
+      checkpointRequired: Boolean(projectionChange || cursor?.checkpointRequired),
+      checkpointOwnershipComplete: Boolean(rebuild || cursor?.checkpointOwnershipComplete || !cursor),
+      workingSetGeneration: projectionChange ? cursor?.workingSetGeneration : replicaGeneration,
+      replicaGeneration,
+    });
   });
+}
+
+function evictionKeys(cursor: CursorRow, history: readonly HistoryRow[]): string[] {
+  const keys = new Set(cursor.checkpointRows);
+  // Older clients did not add tail-created rows to checkpointRows.
+  for (const key of Object.keys(cursor.lwwWinners ?? {})) {
+    const delimiter = key.indexOf('\u0000');
+    if (delimiter !== -1) keys.add(checkpointEntityKey(key.slice(0, delimiter), key.slice(delimiter + 1)));
+  }
+  for (const row of history) {
+    if (row.channel === cursor.channel) keys.add(checkpointEntityKey(row.entityType, row.entityId));
+  }
+  return [...keys];
 }
 
 async function validateCheckpoint(

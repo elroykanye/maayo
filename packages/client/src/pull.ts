@@ -1,7 +1,7 @@
 import type { ChangesResponse, Mutation } from '@maayo/protocol';
-import type { MaayoDatabase } from './database';
+import { assertReplicaGeneration, type MaayoDatabase, type ReplicaGeneration } from './database';
 import { fetchWithTimeout } from './transport';
-import { applyMutationPage } from './bulk';
+import { applyMutationPage, type ApplyMutationPageOptions } from './bulk';
 
 /**
  * HTTP failure from a push or pull — carries the phase and status so consumers
@@ -48,6 +48,10 @@ export type ApplyMutationHook = (
 ) => Promise<ApplyOutcome>;
 
 export interface PullOptions {
+  /** @internal */
+  expectedGeneration?: ReplicaGeneration;
+  /** @internal */
+  projection?: ApplyMutationPageOptions['projection'];
   baseUrl: string;
   channel: string;
   headers?: Record<string, string>;
@@ -80,6 +84,7 @@ export async function pull(
   opts: PullOptions,
 ): Promise<{ cursor: ChangesResponse['cursor']; result: ApplyResult; hasMore: boolean; entities: number }> {
   const cursor = await db._cursors.get(opts.channel);
+  assertReplicaGeneration(cursor, opts.expectedGeneration);
   const params = new URLSearchParams({ channel: opts.channel });
   if (cursor?.lastReceivedAt) params.set('since', cursor.lastReceivedAt);
   if (cursor?.lastMutationId) params.set('lastMutationId', cursor.lastMutationId);
@@ -100,7 +105,10 @@ export async function pull(
     channel: opts.channel,
     mutations: data.mutations,
     cursor: data.cursor,
-  }, opts);
+  }, { ...opts, expectedGeneration: opts.expectedGeneration ?? {
+    replicaGeneration: cursor?.replicaGeneration,
+    workingSetGeneration: cursor?.workingSetGeneration,
+  } });
 
   return {
     cursor: data.cursor,

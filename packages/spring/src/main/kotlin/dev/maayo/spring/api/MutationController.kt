@@ -3,6 +3,7 @@ package dev.maayo.spring.api
 import dev.maayo.spring.ChannelAuthorizer
 import dev.maayo.spring.DuplicateMutationException
 import dev.maayo.spring.MaayoRepository
+import dev.maayo.spring.PermitAllChannelAuthorizer
 import dev.maayo.spring.SavedMutation
 import org.springframework.http.HttpStatus
 import org.springframework.web.bind.annotation.PostMapping
@@ -46,6 +47,9 @@ class MutationController(
                 !authorizer.canPush(principal, mutation.channel) ->
                     rejected += RejectedMutation(mutation.id, "unauthorized for channel ${mutation.channel}")
 
+                !matchesAuthor(principal, mutation) ->
+                    rejected += RejectedMutation(mutation.id, "author does not match authenticated identity", "author_mismatch")
+
                 repository.existsById(mutation.id) -> {
                     // Idempotent re-delivery — acknowledge without re-saving
                     accepted += AcceptedMutation(mutation.id, Instant.now().toString())
@@ -58,6 +62,12 @@ class MutationController(
         persistWithDuplicateRecovery(toSave, accepted)
 
         return BatchMutationsResponse(accepted = accepted, rejected = rejected)
+    }
+
+    private fun matchesAuthor(principal: Principal?, mutation: Mutation): Boolean {
+        if (principal == null && authorizer is PermitAllChannelAuthorizer) return true
+        val author = authorizer.resolveAuthorIdentityId(principal, mutation.channel)
+        return !author.isNullOrBlank() && author == mutation.authorIdentityId
     }
 
     private fun persistWithDuplicateRecovery(

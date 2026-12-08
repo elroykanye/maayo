@@ -112,6 +112,12 @@ quarantined immediately instead of burning its retry budget.
   `instanceof`, so mixed ESM/CommonJS dependency graphs preserve the contract.
 - **Validate**: reject mutations with a blank `id`.
 - **Authorise**: optionally check the caller is allowed to push to `channel`.
+- **Bind authorship**: authenticated adapters must verify `authorIdentityId` against a trusted
+  server-side identity before accepting a write or acknowledging a duplicate. Express and Nest
+  authorizers must supply `resolveAuthorIdentityId(request, channel)` for writes. Spring defaults
+  to `Principal.name` and allows an application-specific resolver. A missing or mismatched
+  identity is rejected with `author_mismatch`. Permit-all operation without a principal is
+  intended for development and does not establish trusted attribution.
 - **Atomic per mutation**: partial success is fine — the client retries only rejected IDs.
 
 ### Client behaviour on rejection
@@ -187,6 +193,16 @@ The envelope contains `protocolVersion`, `schemaVersion`, `channel`, `projection
 Generic adapters cannot infer application tables or authorization projections. Applications must
 supply a `CheckpointProvider` and a projection resolver whose key changes for every user, role,
 tenant, grant, or schema input that changes visible rows.
+
+Use a separate local database for each authenticated account or tenant. Stop and drain all engines
+using an old authorization context before opening its replacement. When a stored projection changes,
+the engine clears the configured replica tables and merge metadata and resets the affected cursors
+before fetching a new checkpoint. This also removes older rows with no ownership records. Other
+channels rebuild on subsequent sync. Local history and queued edits are retained. Keep local-only
+data outside the configured replacement tables. Configure the expected revision or change the
+projection key when access changes so the engine can detect the transition.
+Give a returning access profile a new revision or key. Previously used projection identities are
+retired locally when access changes so an old engine cannot restore them.
 
 Built-in LWW checkpoints must carry this merge-metadata value for every materialized row:
 

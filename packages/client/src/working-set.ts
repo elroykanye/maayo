@@ -17,11 +17,13 @@ export interface WorkingSetEntry {
 
 export interface WorkingSetRegistryOptions {
   evict?: (descriptor: WorkingSetDescriptor) => void | Promise<void>;
+  onSubscribe?: (descriptor: WorkingSetDescriptor) => void;
   onChange?: (entries: readonly WorkingSetEntry[]) => void;
 }
 
 export class WorkingSetRegistry {
   private readonly entries = new Map<string, WorkingSetEntry>();
+  private readonly evicting = new Set<string>();
 
   constructor(private readonly options: WorkingSetRegistryOptions = {}) {}
 
@@ -47,9 +49,15 @@ export class WorkingSetRegistry {
 
   async evict(id: string): Promise<void> {
     const entry = this.require(id);
-    await this.options.evict?.(entry.descriptor);
-    this.entries.delete(id);
-    this.changed();
+    if (this.evicting.has(id)) throw new Error(`Working set ${id} is already being evicted`);
+    this.evicting.add(id);
+    try {
+      await this.options.evict?.(entry.descriptor);
+      this.entries.delete(id);
+      this.changed();
+    } finally {
+      this.evicting.delete(id);
+    }
   }
 
   active(): WorkingSetDescriptor[] {
@@ -71,6 +79,7 @@ export class WorkingSetRegistry {
       throw new Error(`Working set ${descriptor.id} identity cannot change; evict it first`);
     }
     this.entries.set(descriptor.id, { descriptor: { ...descriptor }, mode });
+    this.options.onSubscribe?.(descriptor);
     this.changed();
   }
 
@@ -88,7 +97,7 @@ export class WorkingSetRegistry {
 
   private byMode(mode: WorkingSetMode): WorkingSetDescriptor[] {
     return [...this.entries.values()]
-      .filter((entry) => entry.mode === mode)
+      .filter((entry) => entry.mode === mode && !this.evicting.has(entry.descriptor.id))
       .map((entry) => ({ ...entry.descriptor }));
   }
 
