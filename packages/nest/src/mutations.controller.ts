@@ -5,7 +5,7 @@ import type {
   AcceptedMutation,
   RejectedMutation,
 } from '@maayo/protocol';
-import { isDuplicateMutationError, SYSTEM_AUTHOR } from '@maayo/protocol';
+import { SYSTEM_AUTHOR } from '@maayo/protocol';
 import { MAAYO_OPTIONS } from './maayo.constants';
 import type { MaayoModuleOptions } from './maayo.options';
 import type { SavedMutation } from './interfaces';
@@ -54,48 +54,24 @@ export class MutationsController {
           continue;
         }
       }
-      if (await store.existsById(mutation.id)) {
-        accepted.push({ id: mutation.id, receivedAt: new Date().toISOString() });
-        continue;
-      }
 
       toSave.push(mutation);
     }
 
-    await this.persistWithDuplicateRecovery(store, toSave, accepted);
-
-    return { accepted, rejected };
-  }
-
-  private acceptSaved(saved: SavedMutation[], accepted: AcceptedMutation[]): void {
-    for (const row of saved) {
-      accepted.push({ id: row.mutation.id, receivedAt: row.receivedAt.toISOString() });
-    }
-  }
-
-  private async persistWithDuplicateRecovery(
-    store: MaayoModuleOptions['store'],
-    mutations: SavedMutation['mutation'][],
-    accepted: AcceptedMutation[],
-  ): Promise<void> {
-    let remaining = mutations;
-    while (remaining.length > 0) {
-      try {
-        this.acceptSaved(await store.saveAll(remaining), accepted);
-        return;
-      } catch (error) {
-        if (!isDuplicateMutationError(error)) throw error;
-        const unresolved: SavedMutation['mutation'][] = [];
-        for (const mutation of remaining) {
-          if (await store.existsById(mutation.id)) {
-            accepted.push({ id: mutation.id, receivedAt: new Date().toISOString() });
-          } else {
-            unresolved.push(mutation);
-          }
+    if (toSave.length > 0) {
+      const saved = await store.insertOrRead(toSave);
+      const requested = new Map(toSave.map((mutation) => [mutation.id, mutation]));
+      for (const { mutation, receivedAt } of saved) {
+        const original = requested.get(mutation.id);
+        if (!original) continue;
+        if (original.channel !== mutation.channel || original.authorIdentityId !== mutation.authorIdentityId) {
+          rejected.push({ id: original.id, reason: 'mutation ID already in use', code: 'mutation_id_conflict' });
+          continue;
         }
-        if (unresolved.length === remaining.length) throw error;
-        remaining = unresolved;
+        accepted.push({ id: mutation.id, receivedAt: receivedAt.toISOString() });
       }
     }
+
+    return { accepted, rejected };
   }
 }

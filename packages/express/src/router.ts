@@ -12,7 +12,6 @@ import {
   CHECKPOINT_REQUIRED,
   isCheckpointEnvelope,
   isSnapshotPackManifest,
-  isDuplicateMutationError,
   SYSTEM_AUTHOR,
 } from '@maayo/protocol';
 import type { MaayoRouterOptions, SavedMutation } from './interfaces';
@@ -54,14 +53,22 @@ export function maayoRouter(options: MaayoRouterOptions): Router {
           continue;
         }
       }
-      if (await store.existsById(mutation.id)) {
-        accepted.push({ id: mutation.id, receivedAt: new Date().toISOString() });
-        continue;
-      }
       toSave.push(mutation);
     }
 
-    await persistWithDuplicateRecovery(store, toSave, accepted);
+    if (toSave.length > 0) {
+      const saved = await store.insertOrRead(toSave);
+      const requested = new Map(toSave.map((mutation) => [mutation.id, mutation]));
+      for (const { mutation, receivedAt } of saved) {
+        const original = requested.get(mutation.id);
+        if (!original) continue;
+        if (original.channel !== mutation.channel || original.authorIdentityId !== mutation.authorIdentityId) {
+          rejected.push({ id: original.id, reason: 'mutation ID already in use', code: 'mutation_id_conflict' });
+          continue;
+        }
+        accepted.push({ id: mutation.id, receivedAt: receivedAt.toISOString() });
+      }
+    }
 
     res.json({ accepted, rejected });
   });
@@ -312,38 +319,6 @@ function chooseEncoding(header: string | undefined): 'br' | 'gzip' | 'identity' 
   if (br > 0 && br >= gzipQuality) return 'br';
   if (gzipQuality > 0) return 'gzip';
   return 'identity';
-}
-
-async function persistWithDuplicateRecovery(
-  store: MaayoRouterOptions['store'],
-  mutations: SavedMutation['mutation'][],
-  accepted: AcceptedMutation[],
-): Promise<void> {
-  let remaining = mutations;
-  while (remaining.length > 0) {
-    try {
-      acceptSaved(await store.saveAll(remaining), accepted);
-      return;
-    } catch (error) {
-      if (!isDuplicateMutationError(error)) throw error;
-      const unresolved: SavedMutation['mutation'][] = [];
-      for (const mutation of remaining) {
-        if (await store.existsById(mutation.id)) {
-          accepted.push({ id: mutation.id, receivedAt: new Date().toISOString() });
-        } else {
-          unresolved.push(mutation);
-        }
-      }
-      if (unresolved.length === remaining.length) throw error;
-      remaining = unresolved;
-    }
-  }
-}
-
-function acceptSaved(saved: SavedMutation[], accepted: AcceptedMutation[]): void {
-  for (const row of saved) {
-    accepted.push({ id: row.mutation.id, receivedAt: row.receivedAt.toISOString() });
-  }
 }
 
 function buildCursor(page: SavedMutation[]): Cursor {

@@ -14,11 +14,33 @@ class JpaMaayoRepository(
     private val mapper: ObjectMapper,
 ) : MaayoRepository {
 
-    override fun existsById(id: String): Boolean = jpa.existsByMaayoId(id)
+    override fun insertOrRead(mutations: List<Mutation>): List<SavedMutation> {
+        val requested = mutations.distinctBy { it.id }
+        var remaining = requested
+        val stored = mutableMapOf<String, MaayoMutationRecord>()
+        while (remaining.isNotEmpty()) {
+            val ids = remaining.map { it.id }
+            try {
+                insertAll(remaining)
+            } catch (error: DuplicateMutationException) {
+                val winners = jpa.findAllByMaayoIdIn(ids)
+                if (winners.isEmpty()) throw error
+                winners.associateByTo(stored) { it.maayoId }
+                remaining = remaining.filterNot { stored.containsKey(it.id) }
+                continue
+            }
+            // Read database-normalized timestamps so a first acknowledgement
+            // has the same precision as all subsequent acknowledgements.
+            jpa.findAllByMaayoIdIn(ids).associateByTo(stored) { it.maayoId }
+            break
+        }
+        return requested.map { stored.getValue(it.id).toSaved() }
+    }
 
-    override fun saveAll(mutations: List<Mutation>): List<SavedMutation> {
+    private fun insertAll(mutations: List<Mutation>) {
         val now = Instant.now()
-        val records = mutations.map { m ->
+        // Acquire uniqueness locks in the same order for overlapping batches.
+        val records = mutations.sortedBy { it.id }.map { m ->
             MaayoMutationRecord(
                 maayoId = m.id,
                 channel = m.channel,
@@ -33,8 +55,8 @@ class JpaMaayoRepository(
                 receivedAt = now,
             )
         }
-        return try {
-            jpa.saveAllAndFlush(records).map { it.toSaved() }
+        try {
+            jpa.saveAllAndFlush(records)
         } catch (error: RuntimeException) {
             if (error.hasDuplicateSqlState()) {
                 throw DuplicateMutationException(cause = error)

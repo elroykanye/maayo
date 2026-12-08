@@ -8,11 +8,12 @@ import java.time.Instant
  * provide a default JPA implementation when Spring Data JPA is on the classpath).
  */
 interface MaayoRepository {
-    /** Returns true if a mutation with this ULID has already been accepted. */
-    fun existsById(id: String): Boolean
-
-    /** Persists a batch of new mutations and returns them with server-assigned [receivedAt]. */
-    fun saveAll(mutations: List<Mutation>): List<SavedMutation>
+    /**
+     * Insert by unique mutation ID or return the committed winner for that ID.
+     * Return one stored row per requested ID with its original receipt timestamp.
+     * Preserve existing rows and continue processing unrelated IDs on duplicates.
+     */
+    fun insertOrRead(mutations: List<Mutation>): List<SavedMutation>
 
     /**
      * Returns mutations for [channel] and all sub-channels (prefix match on channel + '/')

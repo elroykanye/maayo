@@ -3,11 +3,30 @@ package dev.maayo.spring.jpa
 import org.springframework.data.jpa.repository.JpaRepository
 import org.springframework.data.jpa.repository.Query
 import org.springframework.data.repository.query.Param
+import org.springframework.transaction.annotation.Propagation
+import org.springframework.transaction.annotation.Transactional
 import java.time.Instant
 
 interface MaayoMutationJpaRepository : JpaRepository<MaayoMutationRecord, Long> {
 
     fun existsByMaayoId(maayoId: String): Boolean
+
+    // A losing insert must roll back before looking up the committed winner,
+    // even when the caller has an outer transaction.
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    override fun <S : MaayoMutationRecord> saveAllAndFlush(entities: Iterable<S>): List<S>
+
+    // A constructor projection reads the database values even when an
+    // open-in-view persistence context still holds the pre-flush entities.
+    @Transactional(readOnly = true, propagation = Propagation.REQUIRES_NEW)
+    @Query("""
+        SELECT NEW dev.maayo.spring.jpa.MaayoMutationRecord(
+            m.id, m.maayoId, m.channel, m.entityType, m.entityId, m.op, m.payload,
+            m.authorIdentityId, m.deviceId, m.clientTs, m.parentIds, m.receivedAt
+        )
+        FROM MaayoMutationRecord m WHERE m.maayoId IN :ids
+    """)
+    fun findAllByMaayoIdIn(@Param("ids") ids: Collection<String>): List<MaayoMutationRecord>
 
     /**
      * Finds mutations for a channel (including sub-channels) after the compound

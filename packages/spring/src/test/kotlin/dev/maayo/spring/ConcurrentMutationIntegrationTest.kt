@@ -9,7 +9,7 @@ import dev.maayo.spring.test.TestApplication
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
-import org.mockito.ArgumentMatchers.anyString
+import org.mockito.ArgumentMatchers.anyList
 import org.mockito.Mockito.doAnswer
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc
@@ -21,7 +21,6 @@ import org.springframework.test.web.servlet.post
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicInteger
 
 @SpringBootTest(classes = [TestApplication::class])
 @AutoConfigureMockMvc
@@ -35,18 +34,12 @@ class ConcurrentMutationIntegrationTest {
     fun `simultaneous duplicate HTTP requests preserve an unrelated row through the JPA unique constraint`() {
         val raced = mutation("01HTEST0000000000000000040")
         val unrelated = mutation("01HTEST0000000000000000041")
-        val initialChecks = AtomicInteger()
-        val bothRequestsChecked = CountDownLatch(2)
+        val bothRequestsReady = CountDownLatch(2)
         doAnswer { invocation ->
-            val id = invocation.getArgument<String>(0)
-            if (id == raced.id && initialChecks.incrementAndGet() <= 2) {
-                bothRequestsChecked.countDown()
-                assertTrue(bothRequestsChecked.await(5, TimeUnit.SECONDS), "both requests must reach existsById")
-                false
-            } else {
-                jpa.existsByMaayoId(id)
-            }
-        }.`when`(repository).existsById(anyString())
+            bothRequestsReady.countDown()
+            assertTrue(bothRequestsReady.await(5, TimeUnit.SECONDS), "both requests must attempt to persist")
+            invocation.callRealMethod()
+        }.`when`(repository).insertOrRead(anyList())
 
         val executor = Executors.newFixedThreadPool(2)
         try {
@@ -60,7 +53,9 @@ class ConcurrentMutationIntegrationTest {
             val firstResponse = first.get(10, TimeUnit.SECONDS)
             val secondResponse = second.get(10, TimeUnit.SECONDS)
 
-            assertTrue(firstResponse.accepted.any { it.id == raced.id })
+            val persisted = jpa.findAllByMaayoIdIn(listOf(raced.id, unrelated.id)).associateBy { it.maayoId }
+            assertEquals(persisted.getValue(raced.id).receivedAt.toString(), firstResponse.accepted.single().receivedAt)
+            assertEquals(firstResponse.accepted.single(), secondResponse.accepted.single { it.id == raced.id })
             assertEquals(setOf(raced.id, unrelated.id), secondResponse.accepted.map { it.id }.toSet())
             assertTrue(jpa.existsByMaayoId(raced.id))
             assertTrue(jpa.existsByMaayoId(unrelated.id))

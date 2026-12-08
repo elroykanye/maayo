@@ -11,8 +11,12 @@ export interface SavedMutation {
 }
 
 export interface MaayoStore {
-  existsById(id: string): Promise<boolean>;
-  saveAll(mutations: Mutation[]): Promise<SavedMutation[]>;
+  /**
+   * Insert by unique mutation ID or read the committed winner. Return one
+   * stored row per requested ID, with its original server receipt timestamp.
+   * A duplicate must leave the stored row unchanged and let other IDs persist.
+   */
+  insertOrRead(mutations: Mutation[]): Promise<SavedMutation[]>;
   findChanges(channel: string, since: Date | null, limit: number): Promise<SavedMutation[]>;
   /**
    * Continue after the compound (receivedAt, mutationId) cursor returned by Maayo.
