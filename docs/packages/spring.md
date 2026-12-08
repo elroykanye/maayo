@@ -29,7 +29,7 @@ class JdbcMaayoRepository(private val jdbc: JdbcTemplate) : MaayoRepository {
     @Transactional(isolation = Isolation.READ_COMMITTED)
     override fun insertOrRead(mutations: List<Mutation>): List<SavedMutation> {
         val now = Instant.now()
-        return mutations.map { m ->
+        return mutations.distinctBy { it.id }.sortedBy { it.id }.map { m ->
             jdbc.update(
                 """INSERT INTO maayo_mutation
                    (maayo_id, channel, entity_type, entity_id, op, payload,

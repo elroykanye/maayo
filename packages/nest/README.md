@@ -38,12 +38,13 @@ export class TypeOrmMaayoStore implements MaayoStore {
 
   // PostgreSQL with a unique constraint on the physical maayo_id column.
   async insertOrRead(mutations: Mutation[]): Promise<SavedMutation[]> {
+    const ordered = [...mutations].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
     const receivedAt = new Date();
     return this.repo.manager.transaction('READ COMMITTED', async (manager) => {
       const repo = manager.getRepository(MutationRecord);
-      const ids = mutations.map(({ id }) => id);
+      const ids = ordered.map(({ id }) => id);
       await repo.createQueryBuilder().insert()
-        .values(mutations.map(({ id, ...mutation }) => ({ ...mutation, maayoId: id, receivedAt })))
+        .values(ordered.map(({ id, ...mutation }) => ({ ...mutation, maayoId: id, receivedAt })))
         .onConflict('(maayo_id) DO NOTHING')
         .execute();
       const records = await repo.findBy({ maayoId: In(ids) });
