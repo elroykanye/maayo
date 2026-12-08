@@ -80,6 +80,9 @@ describe('SyncEngine checkpoint sync', () => {
         : jsonResponse({ mutations: [], cursor: { lastMutationId: null, lastReceivedAt: null }, hasMore: false })));
     const first = new SyncEngine(config);
     const dormant = new SyncEngine(config);
+    const unpinned = new SyncEngine({
+      ...config, checkpoint: { ...config.checkpoint, expectedProjectionRevision: undefined },
+    });
     try {
       await first.sync();
       expect(await first.db.table('Student').get('old')).toBeDefined();
@@ -112,12 +115,16 @@ describe('SyncEngine checkpoint sync', () => {
         expect(second.status).toBe('idle');
         expect(await second.db.table('Student').toArray()).toEqual([{ id: 'new', name: 'Current projection' }]);
         expect(await second.db._cursors.get('org:1')).toMatchObject({ checkpointProjectionRevision: 'grants:v2' });
+        const requestCount = vi.mocked(fetch).mock.calls.length;
+        await unpinned.sync();
+        expect(fetch).toHaveBeenCalledTimes(requestCount);
       } finally {
         second.stop();
       }
     } finally {
       first.stop();
       dormant.stop();
+      unpinned.stop();
       vi.unstubAllGlobals();
       await first.db.delete();
     }

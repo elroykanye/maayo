@@ -664,10 +664,10 @@ export class SyncEngine {
     if (!config) return { cursor, generation };
     const projectionKey = descriptor?.projectionKey ?? await this._checkpointProjectionKey(channel, config);
     const projectionRevision = descriptor?.projectionRevision ?? config.expectedProjectionRevision;
+    if (isRetiredProjection(cursor, projectionKey, projectionRevision)) return undefined;
     const projectionChanged = cursor?.checkpointProjectionKey !== undefined
       && (cursor.checkpointProjectionKey !== projectionKey
         || (projectionRevision !== undefined && cursor.checkpointProjectionRevision !== projectionRevision));
-    if (projectionChanged && isRetiredProjection(cursor, projectionKey, projectionRevision)) return undefined;
     if (projectionChanged) {
       await evictCheckpointChannel(this.db, channel, config.replaceEntityTypes, config.metaTable, {
         key: projectionKey, revision: projectionRevision, generation,
