@@ -20,27 +20,28 @@ Requires Spring Boot 3.x, Java 17+.
 
 Add the dependency. A `maayo_mutation` table is created automatically via Hibernate DDL and the two controllers register. Nothing else needed.
 
-### Path 2: bring your own SQL store (plain JDBC, JOOQ, R2DBC, …)
+### Path 2: bring your own SQL store (PostgreSQL example)
 
 ```kotlin
 @Component
 class JdbcMaayoRepository(private val jdbc: JdbcTemplate) : MaayoRepository {
 
-    override fun existsById(id: String): Boolean =
-        jdbc.queryForObject(
-            "SELECT COUNT(*) FROM maayo_mutation WHERE maayo_id = ?", Int::class.java, id
-        )!! > 0
-
-    override fun saveAll(mutations: List<Mutation>): List<SavedMutation> {
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    override fun insertOrRead(mutations: List<Mutation>): List<SavedMutation> {
         val now = Instant.now()
-        mutations.forEach { m ->
+        return mutations.distinctBy { it.id }.sortedBy { it.id }.map { m ->
             jdbc.update(
-                "INSERT INTO maayo_mutation (maayo_id, channel, entity_type, entity_id, op, payload, author_identity_id, device_id, client_ts, received_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                """INSERT INTO maayo_mutation
+                   (maayo_id, channel, entity_type, entity_id, op, payload,
+                    author_identity_id, device_id, client_ts, received_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT (maayo_id) DO NOTHING""",
                 m.id, m.channel, m.entityType, m.entityId, m.op, m.payload,
-                m.authorIdentityId, m.deviceId, m.clientTs, now
+                m.authorIdentityId, m.deviceId, m.clientTs, now,
             )
+            jdbc.queryForObject("SELECT * FROM maayo_mutation WHERE maayo_id = ?", { rs, _ ->
+                rs.toSaved()
+            }, m.id)!!
         }
-        return mutations.map { SavedMutation(it, now) }
     }
 
     override fun findChanges(channel: String, since: Instant?, limit: Int): List<SavedMutation> {
@@ -85,16 +86,15 @@ class JdbcMaayoRepository(private val jdbc: JdbcTemplate) : MaayoRepository {
 @Component
 class MongoMaayoRepository(private val mongo: MongoTemplate) : MaayoRepository {
 
-    override fun existsById(id: String): Boolean =
-        mongo.exists(Query(Criteria.where("maayoId").`is`(id)), MaayoDocument::class.java)
-
-    override fun saveAll(mutations: List<Mutation>): List<SavedMutation> {
-        val now = Instant.now()
-        return mutations.map { m ->
-            mongo.save(m.toDocument(now))
-            SavedMutation(m, now)
+    override fun insertOrRead(mutations: List<Mutation>): List<SavedMutation> =
+        mutations.map { mutation ->
+            val filter = Query(Criteria.where("maayoId").`is`(mutation.id))
+            try {
+                mongo.insert(mutation.toDocument(Instant.now())).toSaved()
+            } catch (error: DuplicateKeyException) {
+                mongo.findOne(filter, MaayoDocument::class.java)?.toSaved() ?: throw error
+            }
         }
-    }
 
     override fun findChanges(channel: String, since: Instant?, limit: Int): List<SavedMutation> {
         // Channel hierarchy: exact match OR starts with "channel/"
@@ -142,11 +142,8 @@ class MongoMaayoRepository(private val mongo: MongoTemplate) : MaayoRepository {
 
 ```kotlin
 interface MaayoRepository {
-    /** True if a mutation with this ULID has already been accepted (idempotency check). */
-    fun existsById(id: String): Boolean
-
-    /** Persists new mutations and returns them with a server-assigned receivedAt timestamp. */
-    fun saveAll(mutations: List<Mutation>): List<SavedMutation>
+    /** Insert each ID or return its existing committed row and original timestamp. */
+    fun insertOrRead(mutations: List<Mutation>): List<SavedMutation>
 
     /**
      * Returns mutations for [channel] and all sub-channels (i.e. channel == x OR channel starts with x/)
@@ -171,10 +168,10 @@ The four-argument method has a source-compatible default, but that default throw
 continuation is requested. Custom repositories must override it with ordering and filtering by
 `(receivedAt, mutation.id)` before serving continuation pages.
 
-`saveAll` implementations should throw `DuplicateMutationException` only for a mutation-ID unique
-constraint race. The controller re-reads the remaining IDs and retries while each conflict makes
-progress, so overlapping races do not strand unrelated rows. A typed conflict with no newly visible
-duplicate is rethrown; unrelated persistence failures remain visible.
+Custom repositories must implement `insertOrRead` when upgrading. Give the mutation ID a unique
+constraint or index, including `maayoId` in the MongoDB example. The JPA repository attempts the
+insert in an isolated transaction, reads committed winners after a uniqueness conflict, and retries
+only remaining IDs. Unrelated persistence failures remain visible.
 
 ---
 

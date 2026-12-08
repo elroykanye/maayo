@@ -6,7 +6,7 @@ import dev.maayo.spring.api.BatchMutationsResponse
 import dev.maayo.spring.api.ChangesResponse
 import dev.maayo.spring.api.Mutation
 import dev.maayo.spring.test.TestApplication
-import org.junit.jupiter.api.BeforeEach
+import dev.maayo.spring.jpa.MaayoMutationJpaRepository
 import org.junit.jupiter.api.Test
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc
@@ -25,14 +25,7 @@ class MaayoIntegrationTest {
 
     @Autowired lateinit var mvc: MockMvc
     @Autowired lateinit var mapper: ObjectMapper
-    @Autowired lateinit var repository: MaayoRepository
-
-    @BeforeEach
-    fun setup() {
-        // Ensure clean state — cast to JPA impl for truncation
-        val jpaRepo = (repository as? dev.maayo.spring.jpa.JpaMaayoRepository)
-        // Reset via direct JPA (only in tests)
-    }
+    @Autowired lateinit var jpa: MaayoMutationJpaRepository
 
     @Test
     fun `POST sync mutations accepts valid mutations`() {
@@ -82,10 +75,10 @@ class MaayoIntegrationTest {
         val body = mapper.writeValueAsString(request)
 
         // First push
-        mvc.post("/sync/mutations") {
+        val first = mvc.post("/sync/mutations") {
             contentType = MediaType.APPLICATION_JSON
             content = body
-        }.andExpect { status { isOk() } }
+        }.andExpect { status { isOk() } }.andReturn()
 
         // Second push — must also accept (idempotent)
         val result = mvc.post("/sync/mutations") {
@@ -96,6 +89,8 @@ class MaayoIntegrationTest {
         val response = mapper.readValue(result.response.contentAsString, BatchMutationsResponse::class.java)
         assertEquals(1, response.accepted.size)
         assertEquals(0, response.rejected.size)
+        val original = mapper.readValue(first.response.contentAsString, BatchMutationsResponse::class.java)
+        assertEquals(original.accepted.single(), response.accepted.single())
     }
 
     @Test
@@ -119,7 +114,7 @@ class MaayoIntegrationTest {
         val response = mapper.readValue(result.response.contentAsString, BatchMutationsResponse::class.java)
         assertEquals(1, response.accepted.size)
         assertEquals(0, response.rejected.size)
-        assertTrue(repository.existsById(mutation.id))
+        assertTrue(jpa.existsByMaayoId(mutation.id))
     }
 
     @Test
@@ -306,6 +301,6 @@ class MaayoIntegrationTest {
         assertEquals(0, response.accepted.size)
         assertEquals(1, response.rejected.size)
         assertEquals("reserved_author", response.rejected[0].code)
-        assertFalse(repository.existsById("01HTEST0000000000000000005"))
+        assertFalse(jpa.existsByMaayoId("01HTEST0000000000000000005"))
     }
 }

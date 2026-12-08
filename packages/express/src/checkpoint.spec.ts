@@ -207,8 +207,7 @@ function provider(value: CheckpointEnvelope = checkpoint()): CheckpointProvider 
 
 function makeStore(overrides: Partial<MaayoStore> = {}): MaayoStore {
   return {
-    existsById: vi.fn().mockResolvedValue(false),
-    saveAll: vi.fn().mockResolvedValue([]),
+    insertOrRead: vi.fn().mockResolvedValue([]),
     findChanges: vi.fn().mockResolvedValue([]),
     ...overrides,
   };

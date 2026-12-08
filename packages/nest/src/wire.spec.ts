@@ -2,7 +2,7 @@ import 'reflect-metadata';
 import { NestFactory } from '@nestjs/core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { INestApplication } from '@nestjs/common';
-import { DuplicateMutationError, type BatchMutationsResponse, type ChangesResponse, type Mutation } from '@maayo/protocol';
+import { type BatchMutationsResponse, type ChangesResponse, type Mutation } from '@maayo/protocol';
 import type { ChannelAuthorizer, MaayoStore, SavedMutation } from './interfaces';
 import { MaayoModule } from './maayo.module';
 
@@ -68,8 +68,25 @@ describe('MaayoModule HTTP boundary', () => {
 
     expect([first.status, second.status]).toEqual([201, 201]);
     expect(first.body.accepted.map(({ id }) => id)).toContain(raced.id);
+    const original = store.persisted.get(raced.id)!.receivedAt.toISOString();
+    expect(first.body.accepted.find(({ id }) => id === raced.id)?.receivedAt).toBe(original);
+    expect(second.body.accepted.find(({ id }) => id === raced.id)?.receivedAt).toBe(original);
     expect(second.body.accepted.map(({ id }) => id).sort()).toEqual([raced.id, unrelated.id].sort());
     expect([...store.persisted.keys()].sort()).toEqual([raced.id, unrelated.id].sort());
+  });
+
+  it('acknowledges a repeated ID only once within a successful HTTP batch', async () => {
+    const store = new ConcurrentUniqueStore();
+    const submit = vi.spyOn(store, 'insertOrRead');
+    const baseUrl = await startApplication(store);
+    const note = makeMutation('01ABCDEFGHJKMNPQRSTVWXYZA6');
+    const response = await postMutations(baseUrl, [note, note]);
+    expect(response.body).toEqual({
+      accepted: [{ id: note.id, receivedAt: '2026-09-02T12:00:00.000Z' }],
+      rejected: [],
+    });
+    expect(submit).toHaveBeenCalledExactlyOnceWith([note]);
+    expect(store.persisted.size).toBe(1);
   });
 
   it('uses one coherent first-entry outcome for conflicting duplicate IDs', async () => {
@@ -194,23 +211,20 @@ class ConcurrentUniqueStore implements MaayoStore {
 
   constructor(private readonly synchronizeFirstTwoSaves = false) {}
 
-  async existsById(id: string): Promise<boolean> {
-    return this.persisted.has(id);
-  }
-
-  async saveAll(mutations: Mutation[]): Promise<SavedMutation[]> {
+  async insertOrRead(mutations: Mutation[]): Promise<SavedMutation[]> {
     this.saveCalls++;
     if (this.synchronizeFirstTwoSaves && this.arrivals < 2) {
       this.arrivals++;
       if (this.arrivals === 2) this.releaseGate();
       await this.gate;
     }
-    if (mutations.some(({ id }) => this.persisted.has(id))) {
-      throw new DuplicateMutationError();
-    }
-    const rows = mutations.map((mutation) => ({ mutation, receivedAt: new Date() }));
-    rows.forEach((row) => this.persisted.set(row.mutation.id, row));
-    return rows;
+    return mutations.map((mutation) => {
+      const existing = this.persisted.get(mutation.id);
+      if (existing) return existing;
+      const row = { mutation, receivedAt: new Date('2026-09-02T12:00:00.000Z') };
+      this.persisted.set(mutation.id, row);
+      return row;
+    });
   }
 
   async findChanges(): Promise<SavedMutation[]> {
@@ -227,8 +241,7 @@ class TiedCursorStore implements MaayoStore {
   private readonly receivedAt = new Date('2026-09-02T00:00:00.000Z');
   private readonly rows = this.ids.map((id) => ({ mutation: makeMutation(id), receivedAt: this.receivedAt }));
 
-  async existsById(): Promise<boolean> { return false; }
-  async saveAll(): Promise<SavedMutation[]> { return []; }
+  async insertOrRead(): Promise<SavedMutation[]> { return []; }
   async findChanges(_channel: string, since: Date | null, limit: number): Promise<SavedMutation[]> {
     return this.rows.filter((row) => !since || row.receivedAt > since).slice(0, limit);
   }

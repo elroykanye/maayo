@@ -12,6 +12,11 @@ app.use('/sync', maayoRouter({
 }));
 ```
 
+Implement `store.insertOrRead(mutations)` with a database uniqueness constraint on
+mutation ID. Return the committed row and original receipt timestamp for each ID.
+Custom stores upgrading from `existsById` and `saveAll` must add this method.
+See the [persistence contract](../../docs/protocol.md#server-contract).
+
 Checkpoint support is optional. When enabled, the application owns the consistent
 `CheckpointProvider` and must partition `checkpointProjectionKey` by every identity, role, tenant,
 grant, and schema input that affects visible rows. If the store archives replay history, implement

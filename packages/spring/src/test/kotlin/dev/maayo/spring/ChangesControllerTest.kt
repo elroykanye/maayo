@@ -10,8 +10,7 @@ class ChangesControllerTest {
     @Test
     fun `legacy repository fails explicitly for a compound continuation`() {
         val repository = object : MaayoRepository {
-            override fun existsById(id: String) = false
-            override fun saveAll(mutations: List<Mutation>) = emptyList<SavedMutation>()
+            override fun insertOrRead(mutations: List<Mutation>) = emptyList<SavedMutation>()
             override fun findChanges(channel: String, since: Instant?, limit: Int) = emptyList<SavedMutation>()
         }
         val controller = ChangesController(repository, PermitAllChannelAuthorizer(), MaayoProperties())

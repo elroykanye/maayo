@@ -103,13 +103,16 @@ quarantined immediately instead of burning its retry budget.
 
 ### Server contract
 
-- **Idempotent**: if `id` already exists, re-accept it without saving again.
-- **Atomic duplicate recovery**: persistence adapters recover only a known unique-ID conflict.
-  Express and Nest stores signal that case with `DuplicateMutationError`; Spring repositories use
-  `DuplicateMutationException`. If another ID races during recovery, adapters retry only while the
-  unresolved set shrinks; a conflict with no progress and all other persistence failures remain errors.
-  Node adapters recognize the error's stable `MAAYO_DUPLICATE_MUTATION` discriminator rather than
-  `instanceof`, so mixed ESM/CommonJS dependency graphs preserve the contract.
+- **Idempotent**: return the original server receipt timestamp for a repeated mutation.
+- **Atomic insert-or-read**: implement `insertOrRead(mutations)` in the store or repository.
+  Enforce a database uniqueness constraint on the mutation ID, insert without overwriting a
+  winner, and return the committed row for each input ID. Keep unrelated writes moving on a
+  duplicate. Propagate unrelated database errors.
+- **Upgrade**: replace the old `existsById()` and `saveAll()` push integration with the new method.
+  A process-local lock cannot coordinate separate server instances. The built-in Spring JPA
+  repository supplies the new method.
+- **Scope**: a stored ID with a different channel or author returns `mutation_id_conflict`
+  without exposing its receipt timestamp.
 - **Validate**: reject mutations with a blank `id`.
 - **Authorise**: optionally check the caller is allowed to push to `channel`.
 - **Bind authorship**: authenticated adapters must verify `authorIdentityId` against a trusted

@@ -246,8 +246,7 @@ class CheckpointProtocolIntegrationTest {
         var readCount = 0
             private set
 
-        override fun existsById(id: String) = mutations.any { it.mutation.id == id }
-        override fun saveAll(mutations: List<Mutation>) = emptyList<SavedMutation>()
+        override fun insertOrRead(mutations: List<Mutation>) = emptyList<SavedMutation>()
         override fun findChanges(channel: String, since: Instant?, limit: Int): List<SavedMutation> =
             findChanges(channel, since, null, limit)
 

@@ -24,9 +24,9 @@ Maayo is database-agnostic. Implement the `MaayoStore` interface using any ORM:
 ```ts
 import { Injectable } from '@nestjs/common';
 import type { MaayoStore, SavedMutation } from '@maayo/nest';
-import { DuplicateMutationError, type Mutation } from '@maayo/protocol';
+import type { Mutation } from '@maayo/protocol';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { In, Repository } from 'typeorm';
 import { MutationRecord } from './mutation-record.entity';
 
 @Injectable()
@@ -36,15 +36,23 @@ export class TypeOrmMaayoStore implements MaayoStore {
     private readonly repo: Repository<MutationRecord>,
   ) {}
 
-  async existsById(id: string) {
-    return this.repo.existsBy({ maayoId: id });
-  }
-
-  async saveAll(mutations: Mutation[]): Promise<SavedMutation[]> {
+  // PostgreSQL with a unique constraint on the physical maayo_id column.
+  async insertOrRead(mutations: Mutation[]): Promise<SavedMutation[]> {
+    const ordered = [...mutations].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
     const receivedAt = new Date();
-    const records = this.repo.create(mutations.map(m => ({ ...m, maayoId: m.id, receivedAt })));
-    await this.repo.save(records);
-    return mutations.map(mutation => ({ mutation, receivedAt }));
+    return this.repo.manager.transaction('READ COMMITTED', async (manager) => {
+      const repo = manager.getRepository(MutationRecord);
+      const ids = ordered.map(({ id }) => id);
+      await repo.createQueryBuilder().insert()
+        .values(ordered.map(({ id, ...mutation }) => ({ ...mutation, maayoId: id, receivedAt })))
+        .onConflict('(maayo_id) DO NOTHING')
+        .execute();
+      const records = await repo.findBy({ maayoId: In(ids) });
+      return records.map(({ maayoId, receivedAt, ...mutation }) => ({
+        mutation: { ...mutation, id: maayoId },
+        receivedAt,
+      }));
+    });
   }
 
   async findChanges(channel: string, since: Date | null, limit: number): Promise<SavedMutation[]> {
@@ -79,12 +87,9 @@ export class TypeOrmMaayoStore implements MaayoStore {
 }
 ```
 
-`saveAll` must enforce a unique mutation-ID constraint atomically. If that specific constraint
-loses a race, translate the database error to `DuplicateMutationError`; do not translate connection,
-transaction, or other persistence failures. The adapter re-reads and retries the unresolved subset
-while each typed conflict makes progress, so repeated overlapping races still preserve unrelated rows.
-The adapter uses the protocol package's stable error discriminator, so a CommonJS store and ESM
-adapter (or the reverse) do not need to share the same JavaScript constructor instance.
+Upgrade custom stores by implementing `insertOrRead`. Return the original committed record
+and receipt timestamp for each request ID. Keep the unique constraint in the database so
+multiple application instances share the same guarantee.
 
 ### 2. Register `MaayoModule` in your app
 
@@ -134,8 +139,7 @@ That's it. Your NestJS app now serves:
 
 | Method | Description |
 |--------|-------------|
-| `existsById(id)` | Return true if the ULID was already accepted (idempotency check) |
-| `saveAll(mutations)` | Persist a batch; return each with a server-assigned `receivedAt` |
+| `insertOrRead(mutations)` | Atomically insert each ID or return its existing row and original receipt timestamp |
 | `findChanges(channel, since, limit)` | Return the first page for a channel and sub-channels, ordered by `(receivedAt, id)` |
 | `findChangesByCursor(channel, since, lastMutationId, limit)` | Optional source-compatible seam required for continuation pages; continue strictly after the pair |
 | `isCursorRetained(channel, since, lastMutationId)` | Required when replay history is archived; return false before any unsafe partial tail is read |

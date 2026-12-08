@@ -8,8 +8,12 @@ import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Test
 import org.mockito.ArgumentMatchers.anyList
 import org.mockito.Mockito.doThrow
+import org.mockito.Mockito.doAnswer
+import org.mockito.Mockito.verify
+import org.mockito.Mockito.times
 import org.mockito.Mockito.mock
 import java.sql.SQLException
+import java.time.Instant
 
 class JpaMaayoRepositoryTest {
     @Test
@@ -18,7 +22,7 @@ class JpaMaayoRepositoryTest {
         val repository = repositoryThrowing(failure)
 
         assertThrows(DuplicateMutationException::class.java) {
-            repository.saveAll(listOf(mutation()))
+            repository.insertOrRead(listOf(mutation()))
         }
     }
 
@@ -28,10 +32,38 @@ class JpaMaayoRepositoryTest {
         val repository = repositoryThrowing(failure)
 
         val thrown = assertThrows(RuntimeException::class.java) {
-            repository.saveAll(listOf(mutation()))
+            repository.insertOrRead(listOf(mutation()))
         }
 
         assertEquals(failure, thrown)
+    }
+
+    @Test
+    fun `repeated duplicate races recover committed winners and still insert the unrelated row`() {
+        val ids = (1..3).map { "01HTEST000000000000000004${it}" }
+        val persisted = mutableMapOf<String, MaayoMutationRecord>()
+        val jpa = mock(MaayoMutationJpaRepository::class.java)
+        val receipt = Instant.parse("2026-09-02T00:00:00Z")
+        doAnswer { call ->
+            val rows = call.getArgument<List<MaayoMutationRecord>>(0)
+            val committed = rows.first()
+            persisted[committed.maayoId] = MaayoMutationRecord(
+                maayoId = committed.maayoId, channel = committed.channel,
+                entityType = committed.entityType, entityId = committed.entityId,
+                op = committed.op, payload = committed.payload, authorIdentityId = committed.authorIdentityId,
+                deviceId = committed.deviceId, clientTs = committed.clientTs, receivedAt = receipt,
+            )
+            if (rows.size > 1) throw RuntimeException(SQLException("Duplicate entry", "23505"))
+            rows
+        }.`when`(jpa).saveAllAndFlush(anyList())
+        doAnswer { call ->
+            call.getArgument<Collection<String>>(0).mapNotNull { persisted[it] }
+        }.`when`(jpa).findAllByMaayoIdIn(anyList())
+
+        val result = JpaMaayoRepository(jpa, ObjectMapper()).insertOrRead(ids.map { mutation().copy(id = it) })
+        assertEquals(ids, result.map { it.mutation.id })
+        assertEquals(List(3) { receipt }, result.map { it.receivedAt })
+        verify(jpa, times(3)).saveAllAndFlush(anyList<MaayoMutationRecord>())
     }
 
     private fun repositoryThrowing(failure: RuntimeException): JpaMaayoRepository {
