@@ -21,6 +21,12 @@ await engine.evict('visible-school');       // remove only exclusively owned row
 
 Overlapping working sets may share identical rows. Eviction uses persisted ownership references, so a row remains until its final working set releases it. Conflicting representations of the same entity are rejected rather than leaking one projection into another.
 
+Working-set eviction is persisted for all engines sharing the IndexedDB database. Existing
+subscriptions and checkpoint or replay responses started before eviction cannot re-materialize the
+channel. Call `subscribe` or `prefetch` explicitly to load it again through the engine. Other
+channels continue to sync. If an older replica has incomplete ownership records, eviction clears
+the configured replica tables and resets shared cursors so the other channels can rebuild.
+
 ## Snapshot packs
 
 Use `SnapshotPackService` with a `SnapshotPackSource` and `SnapshotPackStore`, or implement the narrow `SnapshotPackProvider` interface. `MemorySnapshotPackStore` is intended for one-process deployments; production stores can place immutable chunks in an object store/CDN while keeping manifests in a short-lived cache.

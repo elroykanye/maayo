@@ -195,10 +195,14 @@ supply a `CheckpointProvider` and a projection resolver whose key changes for ev
 tenant, grant, or schema input that changes visible rows.
 
 Use a separate local database for each authenticated account or tenant. Stop and drain all engines
-using an old authorization context before opening its replacement. When upgrading an existing
-replica, re-clone it before reusing it for a different projection if custom or policy merges may
-have written older rows whose ownership was never recorded. Preserve unsynced work during that
-migration.
+using an old authorization context before opening its replacement. When a stored projection changes,
+the engine clears the configured replica tables and merge metadata and resets the affected cursors
+before fetching a new checkpoint. This also removes older rows with no ownership records. Other
+channels rebuild on subsequent sync. Local history and queued edits are retained. Keep local-only
+data outside the configured replacement tables. Configure the expected revision or change the
+projection key when access changes so the engine can detect the transition.
+Give a returning access profile a new revision or key. Previously used projection identities are
+retired locally when access changes so an old engine cannot restore them.
 
 Built-in LWW checkpoints must carry this merge-metadata value for every materialized row:
 

@@ -1,6 +1,6 @@
 import type { Cursor, Mutation } from '@maayo/protocol';
 import type { Table } from 'dexie';
-import type { CursorRow, HistoryRow, LwwWinnerRow, MaayoDatabase } from './database';
+import { assertReplicaGeneration, ReplicaChangedError, type CursorRow, type HistoryRow, type LwwWinnerRow, type MaayoDatabase, type ReplicaGeneration } from './database';
 import type { ApplyMutationHook, ApplyOutcome, ApplyResult } from './pull';
 import {
   applyPolicyMutation,
@@ -16,6 +16,10 @@ export interface MutationPage {
 }
 
 export interface ApplyMutationPageOptions {
+  /** @internal */
+  expectedGeneration?: ReplicaGeneration;
+  /** @internal */
+  projection?: { key: string; revision?: string };
   softDelete?: boolean;
   applyMutation?: ApplyMutationHook;
   onApplied?: (mutation: Mutation, outcome: ApplyOutcome) => void;
@@ -70,11 +74,20 @@ export async function applyMutationPage(
   const observations: Array<[Mutation, ApplyOutcome]> = [];
   let result: ApplyResult = { applied: 0, skipped: 0 };
   await db.transaction('rw', transactionTables, async () => {
+    const cursor = await db._cursors.get(page.channel);
+    assertReplicaGeneration(cursor, options.expectedGeneration);
+    if (cursor?.checkpointRequired) throw new ReplicaChangedError('Replica requires a checkpoint before replay');
     if (options.applyMutation && !policyOptions) {
-      result = await applyCustomPage(db, page, options, observations);
-      return;
+      result = await applyCustomPage(db, page, options, observations, cursor);
+    } else {
+      result = await applyFoldedPage(db, page, options, known, policyOptions, metaTable, observations, cursor);
     }
-    result = await applyFoldedPage(db, page, options, known, policyOptions, metaTable, observations);
+    if (cursor?.checkpointProjectionKey === undefined && options.projection) {
+      await db._cursors.update(page.channel, {
+        checkpointProjectionKey: options.projection.key,
+        checkpointProjectionRevision: options.projection.revision,
+      });
+    }
   });
 
   for (const [mutation, outcome] of observations) options.onApplied?.(mutation, outcome);
@@ -93,8 +106,8 @@ async function applyFoldedPage(
   policyOptions: ReturnType<typeof getPolicyOptions>,
   metaTable: Table<PolicyMeta, string> | undefined,
   observations: Array<[Mutation, ApplyOutcome]>,
+  existingCursor: CursorRow | undefined,
 ): Promise<ApplyResult> {
-  const existingCursor = await db._cursors.get(page.channel);
   const lwwWinners: Record<string, LwwWinnerRow> = { ...(existingCursor?.lwwWinners ?? {}) };
   const states = new Map<string, EntityState>();
   for (const [entityType, table] of tables) {
@@ -274,8 +287,8 @@ async function applyCustomPage(
   page: MutationPage,
   options: ApplyMutationPageOptions,
   observations: Array<[Mutation, ApplyOutcome]>,
+  existingCursor: CursorRow | undefined,
 ): Promise<ApplyResult> {
-  const existingCursor = await db._cursors.get(page.channel);
   const lwwWinners: Record<string, LwwWinnerRow> = { ...(existingCursor?.lwwWinners ?? {}) };
   let applied = 0;
   let skipped = 0;

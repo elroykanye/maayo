@@ -17,6 +17,7 @@ export interface WorkingSetEntry {
 
 export interface WorkingSetRegistryOptions {
   evict?: (descriptor: WorkingSetDescriptor) => void | Promise<void>;
+  onSubscribe?: (descriptor: WorkingSetDescriptor) => void;
   onChange?: (entries: readonly WorkingSetEntry[]) => void;
 }
 
@@ -78,6 +79,7 @@ export class WorkingSetRegistry {
       throw new Error(`Working set ${descriptor.id} identity cannot change; evict it first`);
     }
     this.entries.set(descriptor.id, { descriptor: { ...descriptor }, mode });
+    this.options.onSubscribe?.(descriptor);
     this.changed();
   }
 

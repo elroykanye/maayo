@@ -3,6 +3,7 @@ import 'fake-indexeddb/auto';
 import { SyncEngine } from '../engine';
 import { computeCheckpointChecksum, type CheckpointEnvelope } from '../checkpoint';
 import { enqueue } from '../outbox';
+import { MaayoDatabase } from '../database';
 
 function mockFetch(gate: Promise<void>) {
   (globalThis as Record<string, unknown>).fetch = vi.fn(async () => {
@@ -65,7 +66,7 @@ describe('SyncEngine checkpoint sync', () => {
     });
     const config = {
       baseUrl: 'http://test', dbName: crypto.randomUUID(), channels: ['org:1'],
-      tables: { Student: 'id' },
+      tables: { Student: 'id', Preferences: 'id' },
       checkpoint: {
         projectionKey: 'role:teacher:v3', expectedProjectionRevision: 'grants:v1',
         supportedSchemaVersion: '1', replaceEntityTypes: ['Student'],
@@ -78,10 +79,19 @@ describe('SyncEngine checkpoint sync', () => {
         ? (checkpointAvailable ? jsonResponse(current) : jsonResponse({}, 404))
         : jsonResponse({ mutations: [], cursor: { lastMutationId: null, lastReceivedAt: null }, hasMore: false })));
     const first = new SyncEngine(config);
+    const dormant = new SyncEngine(config);
     try {
       await first.sync();
       expect(await first.db.table('Student').get('old')).toBeDefined();
-      first.stop();
+      await first.db._cursors.update('org:1', { checkpointOwnershipComplete: undefined });
+      await first.db.table('Student').put({ id: 'legacy', name: 'Old cached row' });
+      await first.db.table('Preferences').put({ id: 'local' });
+      const queued = await enqueue(first.db, {
+        channel: 'org:1', entityType: 'Student', entityId: 'local', op: 'UPDATE',
+        payload: { name: 'Pending' }, authorIdentityId: 'teacher',
+      });
+      await first.db._outbox.update(queued.id, { nextAttemptAt: '2999-01-01T00:00:00Z' });
+      const queuedBeforeRebuild = await first.db._outbox.get(queued.id);
       current = nextCheckpoint;
       const second = new SyncEngine({
         ...config, checkpoint: { ...config.checkpoint, expectedProjectionRevision: 'grants:v2' },
@@ -91,6 +101,12 @@ describe('SyncEngine checkpoint sync', () => {
         await second.sync();
         expect(second.status).toBe('error');
         expect(await second.db.table('Student').toArray()).toEqual([]);
+        expect(await second.db.table('Preferences').toArray()).toEqual([{ id: 'local' }]);
+        expect(await second.db._outbox.get(queued.id)).toEqual(queuedBeforeRebuild);
+        await first.sync();
+        await dormant.sync();
+        expect(await second.db.table('Student').toArray()).toEqual([]);
+        expect(await second.db._cursors.get('org:1')).toMatchObject({ checkpointProjectionRevision: 'grants:v2' });
         checkpointAvailable = true;
         await second.sync();
         expect(second.status).toBe('idle');
@@ -101,27 +117,39 @@ describe('SyncEngine checkpoint sync', () => {
       }
     } finally {
       first.stop();
+      dormant.stop();
       vi.unstubAllGlobals();
       await first.db.delete();
     }
   });
 
-  it('drains an active working set before completing its eviction', async () => {
+  it.each(['/sync/checkpoint', '/sync/changes'])('keeps an evicted working set absent during %s', async (delayedPath) => {
     const checkpoint = await checkpointEnvelope({
       rows: [{ entityType: 'Student', entityId: 'student', payload: { name: 'Student' } }],
+    });
+    const otherCheckpoint = await checkpointEnvelope({
+      channel: 'org:2',
+      rows: [{ entityType: 'Student', entityId: 'other', payload: { name: 'Other channel' } }],
     });
     let markRequested!: () => void;
     const requested = new Promise<void>((resolve) => { markRequested = resolve; });
     let completeResponse!: (value: Response) => void;
     const response = new Promise<Response>((resolve) => { completeResponse = resolve; });
+    let didWait = false;
+    const emptyPage = { mutations: [], cursor: { lastMutationId: null, lastReceivedAt: null }, hasMore: false };
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
-      if (new URL(String(input)).pathname === '/sync/checkpoint') {
+      const url = new URL(String(input));
+      if (!didWait && url.pathname === delayedPath && url.searchParams.get('channel') === 'org:1') {
+        didWait = true;
         markRequested();
         return response;
       }
-      return jsonResponse({ mutations: [], cursor: { lastMutationId: null, lastReceivedAt: null }, hasMore: false });
+      if (url.pathname === '/sync/checkpoint') {
+        return jsonResponse(url.searchParams.get('channel') === 'org:2' ? otherCheckpoint : checkpoint);
+      }
+      return jsonResponse(emptyPage);
     }));
-    const engine = new SyncEngine({
+    const config = {
       baseUrl: 'http://test', dbName: crypto.randomUUID(), channels: [], tables: { Student: 'id' },
       workingSets: [{
         id: 'students', tenantId: 'school', channel: 'org:1', projectionKey: 'role:teacher:v3',
@@ -130,19 +158,37 @@ describe('SyncEngine checkpoint sync', () => {
       checkpoint: {
         projectionKey: 'role:teacher:v3', supportedSchemaVersion: '1', replaceEntityTypes: ['Student'],
       },
-    });
+    };
+    const engine = new SyncEngine(config);
+    const second = new SyncEngine({ ...config, channels: ['org:2'] });
+    const otherConnection = new MaayoDatabase(config.dbName, config.tables);
+    Object.defineProperty(second, 'db', { value: otherConnection });
     try {
-      const sync = engine.sync();
+      const sync = second.sync();
       await requested;
-      const eviction = engine.evict('students');
-      completeResponse(jsonResponse(checkpoint));
-      await eviction;
+      await engine.evict('students');
+      completeResponse(jsonResponse(delayedPath === '/sync/checkpoint' ? checkpoint : {
+        ...emptyPage,
+        mutations: [{
+          id: 'm-tail', channel: 'org:1', entityType: 'Student', entityId: 'tail',
+          op: 'CREATE', payload: JSON.stringify({ name: 'Tail row' }),
+          authorIdentityId: 'teacher', deviceId: 'device',
+          clientTs: '2026-09-01T00:00:01.000Z', parentIds: [],
+        }],
+        cursor: { lastMutationId: 'm-tail', lastReceivedAt: '2026-09-01T00:00:01.000Z' },
+      }));
       await sync;
-      expect(await engine.db.table('Student').count()).toBe(0);
-      expect(await engine.db._cursors.get('org:1')).toBeUndefined();
+      await second.sync();
+      expect(await engine.db.table('Student').toArray()).toEqual([{ id: 'other', name: 'Other channel' }]);
+      second.subscribe(config.workingSets[0]!);
+      await second.sync();
+      expect(await engine.db.table('Student').get('student')).toEqual({ id: 'student', name: 'Student' });
     } finally {
       engine.stop();
       await engine.waitForIdle();
+      second.stop();
+      await second.waitForIdle();
+      otherConnection.close();
       vi.unstubAllGlobals();
       await engine.db.delete();
     }

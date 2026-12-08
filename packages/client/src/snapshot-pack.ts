@@ -4,7 +4,7 @@ import {
   type SnapshotPackChunkReference,
   type SnapshotPackManifest,
 } from '@maayo/protocol';
-import type { MaayoDatabase } from './database';
+import { readReplicaGeneration, type MaayoDatabase } from './database';
 import {
   CHECKPOINT_PROTOCOL_VERSION,
   installVerifiedCheckpointChunks,
@@ -58,6 +58,7 @@ export async function installSnapshotPackFromHttp(
   db: MaayoDatabase,
   options: SnapshotPackHttpOptions,
 ): Promise<SnapshotPackManifest> {
+  const expectedGeneration = options.expectedGeneration ?? await readReplicaGeneration(db, options.expectedChannel);
   const fetcher = options.fetch ?? globalThis.fetch;
   const headers = typeof options.headers === 'function' ? await options.headers() : (options.headers ?? {});
   const manifestUrl = new URL(`${options.baseUrl.replace(/\/$/, '')}/sync/snapshot-packs/manifest`);
@@ -74,7 +75,7 @@ export async function installSnapshotPackFromHttp(
     const response = await fetcher(chunkUrl, { headers, signal });
     if (!response.ok) throw new Error(`Snapshot chunk request failed: ${response.status}`);
     return response.json() as Promise<SnapshotPackChunk>;
-  }, options, options.signal);
+  }, { ...options, expectedGeneration }, options.signal);
   return manifest;
 }
 
@@ -86,6 +87,7 @@ export async function installSnapshotPack(
   signal?: AbortSignal,
 ): Promise<void> {
   assertExpectedIdentity(manifest, options);
+  const expectedGeneration = options.expectedGeneration ?? await readReplicaGeneration(db, options.expectedChannel);
   const events: SnapshotPackInstallPhaseEvent[] = [];
   let started = nowMs();
   const chunks = await acquireChunks(
@@ -108,7 +110,7 @@ export async function installSnapshotPack(
     projectionKey: manifest.identity.projectionKey,
     projectionRevision: manifest.identity.projectionRevision,
     throughCursor: manifest.identity.throughCursor,
-  }, chunks, options);
+  }, chunks, { ...options, expectedGeneration });
   for (const metric of activationMetrics) {
     events.push(phaseEvent(metric.phase, metric.durationMs, chunks));
   }
