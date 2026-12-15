@@ -92,7 +92,9 @@ Activation keeps the generation atomic while making its internal work bounded: e
 
 ## Compression and chunk sizing
 
-Express and Nest snapshot-chunk endpoints negotiate `br` or `gzip` from `Accept-Encoding`. Compression is applied independently to each immutable chunk, so content addressing, resumability, parallel fetch, integrity verification, and cache reuse remain intact. Browsers transparently decode HTTP content encoding before `response.json()`.
+Express and Nest snapshot-chunk endpoints negotiate `br` or `gzip` from `Accept-Encoding`.
+Their checkpoint and chunk responses use Brotli quality 5 to reduce on-demand
+compression cost. The browser benchmark uses the same quality. Compression is applied independently to each immutable chunk, so content addressing, resumability, parallel fetch, integrity verification, and cache reuse remain intact. Browsers transparently decode HTTP content encoding before `response.json()`.
 
 For Spring or a reverse proxy, enable HTTP compression for `application/json`; prefer Brotli or Zstandard where the deployed stack supports them and retain gzip as the compatibility fallback. Do not base64-wrap compressed chunks inside JSON: it adds expansion and duplicates functionality already provided by HTTP.
 

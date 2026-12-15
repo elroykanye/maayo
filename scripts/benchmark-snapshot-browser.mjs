@@ -5,7 +5,7 @@ import { createServer } from 'node:http';
 import { arch, availableParallelism, cpus, platform, tmpdir, totalmem } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { brotliCompressSync, gzipSync } from 'node:zlib';
+import { brotliCompressSync, constants, gzipSync } from 'node:zlib';
 import { buildSnapshotPack } from '../packages/protocol/dist/index.js';
 import { controlStorageQuota } from './snapshot-browser-quota.mjs';
 
@@ -20,10 +20,11 @@ function setting(name, fallback, minimum = 1) {
 const rows = setting('MAAYO_BROWSER_ROWS', 3000);
 const chunkRows = setting('MAAYO_BROWSER_CHUNK_ROWS', 250);
 const chunkEncoding = process.env.MAAYO_BROWSER_CHUNK_ENCODING ?? 'identity';
+const brotliQuality = 5;
 const encoders = new Map([
   ['identity', body => body],
   ['gzip', body => gzipSync(body)],
-  ['br', body => brotliCompressSync(body)],
+  ['br', body => brotliCompressSync(body, { params: { [constants.BROTLI_PARAM_QUALITY]: brotliQuality } })],
 ]);
 const encode = encoders.get(chunkEncoding);
 if (!encode) throw new Error('MAAYO_BROWSER_CHUNK_ENCODING must be identity, gzip, or br');
@@ -262,7 +263,9 @@ try {
   console.log(JSON.stringify({
     profile: { browserVersion, userAgent: report.browser, platform: platform(), arch: arch(), cpu: cpus()[0]?.model,
       threads: availableParallelism(), memoryBytes: totalmem(), node: process.version, rows, chunkRows, chunkEncoding, samples, latencyMs, kibPerSecond, concurrency: 1, timeoutMs, sandbox,
-      ...(quotaBytes ? { quotaBytes } : {}), ...(stalledChunkTimeoutMs ? { stalledChunkTimeoutMs } : {}) },
+      ...(quotaBytes ? { quotaBytes } : {}),
+      ...(stalledChunkTimeoutMs ? { stalledChunkTimeoutMs } : {}),
+      ...(chunkEncoding === 'br' ? { brotliQuality } : {}) },
     snapshotChunkBytes: { identity: identityBytes, wire: wireBytes },
     chunkEncodingMs: Number(encodingMs.toFixed(2)),
     milliseconds: quota ? {
