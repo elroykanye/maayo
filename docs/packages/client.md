@@ -134,10 +134,14 @@ const { cursor, result, hasMore } = await pull(db, {
   limit: 500,
 });
 // result.applied — number of rows written to local tables
-// result.skipped — number of rows skipped by LWW
+// result.skipped — number of changes that did not materialize a row
 ```
 
 `pull` reads the cursor from `_cursors`, fetches from `GET /sync/changes`, applies LWW to each entity table, and updates the cursor.
+
+Built-in merges expect entity payloads to decode to JSON objects. A legacy change with an unusable
+entity payload is reported as skipped through `onApplied`, allowing other changes on the same
+page to sync.
 
 The built-in merge is last-writer-wins on the effective timestamp (payload
 `updatedAt`, else `clientTs`) with a **deterministic tie-break**: equal
