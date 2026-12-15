@@ -140,10 +140,12 @@ const { cursor, result, hasMore } = await pull(db, {
 `pull` reads the cursor from `_cursors`, fetches from `GET /sync/changes`, applies LWW to each entity table, and updates the cursor.
 
 The built-in merge is last-writer-wins on the effective timestamp (payload
-`updatedAt`, else `clientTs`) with a **deterministic tie-break**: equal
-timestamps compare the mutation identity `(deviceId, id)` against the current
-winner's (recovered from `_history`), so every replica picks the same winner
-regardless of arrival order. With `softDelete: true`, DELETEs write a gated
+`updatedAt`, else `clientTs`). If the stored row has neither `updatedAt` nor
+`deletedAt`, it uses the recorded winner's `clientTs`. The client recovers
+an identity from audit history when there is no recorded winner.
+Equal timestamps compare the mutation identity `(deviceId, id)` against
+the stored winner so replay order does not determine the result. With
+`softDelete: true`, DELETEs write a gated
 `{ id, deletedAt }` tombstone a newer upsert can resurrect, instead of an
 unconditional hard delete.
 

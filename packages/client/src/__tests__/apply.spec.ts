@@ -83,6 +83,37 @@ describe('deterministic LWW tie-break', () => {
     expect((await db.table('student').get('stu-abc')).name).toBe('New');
   });
 
+  it.each([false, true])('keeps the materialized winner ahead of historical candidates (custom hook: %s)', async (custom) => {
+    const opts: Partial<PullOptions> = custom ? { applyMutation: (_db, _mutation, apply) => apply() } : {};
+    await callPull([makeMutation({
+      id: 'first',
+      clientTs: '2026-11-01T00:00:00.000Z',
+      payload: JSON.stringify({ name: 'First', updatedAt: '2026-08-01T00:00:00.000Z' }),
+    })], opts);
+    await callPull([makeMutation({
+      id: 'second', op: 'UPDATE',
+      clientTs: '2026-09-01T00:00:00.000Z', payload: JSON.stringify({ name: 'Second' }),
+    })], opts);
+    expect((await db.table('student').get('stu-abc')).name).toBe('Second');
+
+    await callPull([makeMutation({
+      id: 'third', op: 'UPDATE',
+      clientTs: '2026-10-01T00:00:00.000Z', payload: JSON.stringify({ name: 'Third' }),
+    })], opts);
+    expect((await db.table('student').get('stu-abc')).name).toBe('Third');
+  });
+
+  it.each([false, true])('materializes a local echo after acknowledgement (custom hook: %s)', async (custom) => {
+    const echo = makeMutation({ id: 'acknowledged' });
+    await db.table('student').put({ id: echo.entityId, name: 'Local draft' });
+    await db._history.put({ ...echo, receivedAt: '2026-09-02T00:00:00.000Z', source: 'local' });
+
+    const opts: Partial<PullOptions> = custom ? { applyMutation: (_db, _mutation, apply) => apply() } : {};
+    await callPull([echo], opts);
+
+    expect((await db.table('student').get(echo.entityId)).name).toBe('Ada');
+  });
+
   it('a row without history identity loses the tie to a real mutation', async () => {
     // Local row written outside the mutation flow (legacy/bootstrap) — same ts.
     await db.table('student').put({ id: 'stu-abc', name: 'Legacy', updatedAt: ts });

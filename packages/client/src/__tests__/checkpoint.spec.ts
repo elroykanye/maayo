@@ -298,15 +298,16 @@ describe('checkpoint install', () => {
     expect(await db._cursors.get('org:1')).toMatchObject({ lastMutationId: 'before-cursor' });
   });
 
-  it('installs checkpoint LWW winner metadata independently of retained audit history', async () => {
+  it.each([true, false])('applies the checkpoint LWW winner without retained history (updatedAt present: %s)', async (hasUpdatedAt) => {
+    const timestamp = '2026-09-01T00:00:00.000Z';
     const envelope = await checkpoint({
       rows: [{
         entityType: 'Student', entityId: 's-1',
-        payload: { id: 's-1', name: 'Winner', updatedAt: '2026-09-01T00:00:00.000Z' },
+        payload: { id: 's-1', name: 'Winner', ...(hasUpdatedAt ? { updatedAt: timestamp } : {}) },
       }],
       mergeMetadata: [{
         entityType: 'Student', entityId: 's-1',
-        value: { policy: 'LWW', clientTs: '2026-09-01T00:00:00.000Z', deviceId: 'z-device', mutationId: 'winner-z' },
+        value: { policy: 'LWW', clientTs: timestamp, deviceId: 'z-device', mutationId: 'winner-z' },
       }],
     });
     await installCheckpoint(db, envelope, {
@@ -317,7 +318,7 @@ describe('checkpoint install', () => {
       channel: 'org:1',
       mutations: [mutation({
         id: 'loser-a', entityId: 's-1', deviceId: 'a-device',
-        payload: JSON.stringify({ name: 'Loser', updatedAt: '2026-09-01T00:00:00.000Z' }),
+        payload: JSON.stringify({ name: 'Loser', ...(hasUpdatedAt ? { updatedAt: timestamp } : {}) }),
       })],
       cursor: { lastMutationId: 'loser-a', lastReceivedAt: '2026-09-01T00:00:01.000Z' },
     }, { remoteHistoryLimit: 0 });

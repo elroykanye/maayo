@@ -48,7 +48,24 @@ kotlin {
 }
 
 tasks.test {
-    useJUnitPlatform()
+    useJUnitPlatform { excludeTags("browser-interop") }
+}
+
+tasks.register<Test>("browserInteropTest") {
+    description = "Install a Spring snapshot in Chromium and replay the persisted tail."
+    group = LifecycleBasePlugin.VERIFICATION_GROUP
+    testClassesDirs = sourceSets.test.get().output.classesDirs
+    classpath = sourceSets.test.get().runtimeClasspath
+    useJUnitPlatform { includeTags("browser-interop") }
+    testLogging { exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL }
+    val repositoryRoot = projectDir.resolve("../..").canonicalFile
+    systemProperty("maayo.repository.root", repositoryRoot.path)
+    outputs.upToDateWhen { false }
+    doFirst {
+        check(listOf("packages/client/dist/index.js", "packages/protocol/dist/index.js").all {
+            repositoryRoot.resolve(it).isFile
+        }) { "Run pnpm build:client from the repository root before browserInteropTest." }
+    }
 }
 
 publishing {

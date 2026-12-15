@@ -134,3 +134,21 @@ approximate JS heap estimates. The byte counts exclude HTTP headers. The chunks 
 response delay and bandwidth cap. Compare reports with the same profile.
 Containers without a usable Chromium sandbox can opt in to
 `MAAYO_CHROME_NO_SANDBOX=1` in an isolated test environment.
+
+## Spring and browser interoperability
+
+With Node 22+, Java 17, and Chromium installed, run from the repository root:
+
+```sh
+pnpm build:client
+./packages/spring/gradlew -p packages/spring browserInteropTest
+```
+
+The test starts Spring Boot and H2 on loopback. The built browser client installs
+a signed two-chunk v2 pack into IndexedDB, then pushes a queued edit and replays
+three pages. The first new mutation shares the snapshot's receipt timestamp
+and is ordered by its mutation ID. The snapshot's merge metadata keeps that
+older edit from overwriting the installed row.
+
+Set `MAAYO_CHROME_PATH` if Chromium is installed under a different name. The
+Spring CI job runs this task separately from the ordinary Spring suite.
