@@ -54,7 +54,9 @@ class SnapshotPackController(
         }
         val resolved = projectionResolver.resolve(principal, channel, projection)
         val tenantId = tenantResolver.resolve(principal, channel)
-        val chunk = service.chunk(tenantId, channel, resolved.projectionKey, digest, token)
+        val chunk = service.chunk(
+            tenantId, channel, resolved.projectionKey, digest, token, resolved.projectionRevision,
+        )
             ?: throw ResponseStatusException(HttpStatus.NOT_FOUND, "snapshot chunk unavailable")
         return ResponseEntity.ok()
             .cacheControl(CacheControl.maxAge(Duration.ofDays(365)).cachePrivate().immutable())

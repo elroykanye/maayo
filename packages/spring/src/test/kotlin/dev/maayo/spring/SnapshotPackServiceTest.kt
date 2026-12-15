@@ -6,13 +6,51 @@ import com.fasterxml.jackson.databind.node.ObjectNode
 import dev.maayo.spring.api.Cursor
 import java.time.Clock
 import java.time.Instant
+import java.time.ZoneId
 import java.time.ZoneOffset
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Test
 
 class SnapshotPackServiceTest {
+    @Test
+    fun `refreshing a manifest keeps both downloads available until their own expiry`() {
+        val clock = MutableClock(Instant.parse("2026-09-24T00:00:00Z"))
+        val provider = object : CheckpointProvider {
+            override fun createCheckpoint(request: CheckpointRequest) = CheckpointSnapshot(
+                schemaVersion = "3",
+                throughCursor = Cursor("m-9", "2026-09-24T00:00:00Z"),
+                rows = listOf(CheckpointRow("Student", "s-1", """{"name":"Ada"}""")),
+            )
+        }
+        val service = SnapshotPackService(
+            provider, ObjectMapper(), "0123456789abcdef0123456789abcdef", 1, 10, clock,
+        )
+        val projection = CheckpointProjection("default", "teacher:42", "grants:7")
+        val earlier = service.manifest("tenant-a", "org:1", projection)
+        val digest = earlier.chunks.single().digest
+        clock.now = clock.now.plusSeconds(4)
+        val later = service.manifest("tenant-a", "org:1", projection)
+        val sameGeneration = service.manifest("tenant-a", "org:1", projection)
+
+        assertNotEquals(earlier.generation, later.generation)
+        assertEquals(later.generation, sameGeneration.generation)
+        assertEquals(digest, later.chunks.single().digest)
+        assertNotNull(service.chunk("tenant-a", "org:1", projection.projectionKey, digest, earlier.deliveryToken))
+        assertNotNull(service.chunk("tenant-a", "org:1", projection.projectionKey, digest, later.deliveryToken))
+
+        clock.now = clock.now.plusSeconds(6)
+        assertNull(service.chunk("tenant-a", "org:1", projection.projectionKey, digest, earlier.deliveryToken))
+        assertNotNull(service.chunk("tenant-a", "org:1", projection.projectionKey, digest, later.deliveryToken))
+
+        clock.now = clock.now.plusSeconds(4)
+        assertNull(service.chunk("tenant-a", "org:1", projection.projectionKey, digest, later.deliveryToken))
+        val subsequent = service.manifest("tenant-a", "org:1", projection)
+        assertNotNull(service.chunk("tenant-a", "org:1", projection.projectionKey, digest, subsequent.deliveryToken))
+    }
+
     @Test
     fun `emits the version 2 pack installed by the TypeScript client`() {
         val mapper = ObjectMapper().findAndRegisterModules()
@@ -89,5 +127,11 @@ class SnapshotPackServiceTest {
         assertEquals(reference.digest, chunk!!.digest)
         assertNull(service.chunk("tenant-b", "org:1", "member:42", reference.digest, manifest.deliveryToken))
         assertNull(service.chunk("tenant-a", "org:1", "member:42", reference.digest, "wrong-token"))
+    }
+
+    private class MutableClock(var now: Instant) : Clock() {
+        override fun instant() = now
+        override fun getZone(): ZoneId = ZoneOffset.UTC
+        override fun withZone(zone: ZoneId): Clock = fixed(now, zone)
     }
 }
