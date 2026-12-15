@@ -14,7 +14,7 @@ import java.security.Principal
 import java.time.Clock
 import java.time.Instant
 import java.util.Base64
-import java.util.concurrent.ConcurrentHashMap
+import java.util.PriorityQueue
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
@@ -70,7 +70,10 @@ class SnapshotPackService @JvmOverloads constructor(
 ) {
     private val mapper = objectMapper
     private val key = signingKey.toByteArray(StandardCharsets.UTF_8)
-    private val storedChunks = ConcurrentHashMap<String, StoredChunk>()
+    private val deliveryLock = Any()
+    private val storedChunks = mutableMapOf<String, StoredChunk>()
+    private val grants = mutableMapOf<String, DeliveryGrant>()
+    private val expirations = PriorityQueue(compareBy<DeliveryGrant> { it.expiresAt })
 
     init {
         require(signingKey.length >= 32) { "maayo.snapshot-signing-key must contain at least 32 characters" }
@@ -126,9 +129,7 @@ class SnapshotPackService @JvmOverloads constructor(
         )
         val generation = sha256(canonicalBytes(core))
         val token = token(generation, expiresAt.epochSecond)
-        chunks.forEach { (chunk, _) ->
-            storedChunks[chunk.digest] = StoredChunk(identity, generation, expiresAt, chunk)
-        }
+        retainGrant(identity, generation, expiresAt, token, chunks.map { it.first })
         return SnapshotPackManifest(
             identity = identity,
             cacheKey = cacheKey,
@@ -141,25 +142,60 @@ class SnapshotPackService @JvmOverloads constructor(
         )
     }
 
+    @JvmOverloads
     fun chunk(
         tenantId: String,
         channel: String,
         projectionKey: String,
         digest: String,
         deliveryToken: String,
-    ): SnapshotPackChunk? {
-        val stored = storedChunks[digest] ?: return null
-        if (stored.expiresAt <= clock.instant()) {
-            storedChunks.remove(digest, stored)
-            return null
-        }
-        if (stored.identity.tenantId != tenantId || stored.identity.channel != channel
-            || stored.identity.projectionKey != projectionKey) return null
+        projectionRevision: String? = null,
+    ): SnapshotPackChunk? = synchronized(deliveryLock) {
+        pruneExpiredGrants(clock.instant())
+        val grant = grants[deliveryToken.substringBefore('.')] ?: return@synchronized null
+        if (grant.identity.tenantId != tenantId || grant.identity.channel != channel
+            || grant.identity.projectionKey != projectionKey
+            || (projectionRevision != null && grant.identity.projectionRevision != projectionRevision)
+            || digest !in grant.digests) return@synchronized null
         if (!MessageDigest.isEqual(
-                token(stored.generation, stored.expiresAt.epochSecond).toByteArray(),
+                grant.token.toByteArray(),
                 deliveryToken.toByteArray(),
-            )) return null
-        return stored.chunk
+            )) return@synchronized null
+        storedChunks[digest]?.chunk
+    }
+
+    private fun retainGrant(
+        identity: SnapshotPackIdentity,
+        generation: String,
+        expiresAt: Instant,
+        token: String,
+        chunks: List<SnapshotPackChunk>,
+    ): Unit = synchronized(deliveryLock) {
+        pruneExpiredGrants(clock.instant())
+        if (generation in grants) return@synchronized
+        val digests = mutableSetOf<String>()
+        for (chunk in chunks) {
+            if (digests.add(chunk.digest)) {
+                storedChunks.getOrPut(chunk.digest) { StoredChunk(chunk) }.references++
+            }
+        }
+        val grant = DeliveryGrant(identity, generation, expiresAt, token, digests)
+        grants[generation] = grant
+        expirations.add(grant)
+    }
+
+    private fun pruneExpiredGrants(now: Instant) {
+        while (true) {
+            val grant = expirations.peek() ?: return
+            if (grant.expiresAt > now) return
+            expirations.remove()
+            grants.remove(grant.generation)
+            for (digest in grant.digests) {
+                val stored = storedChunks.getValue(digest)
+                stored.references--
+                if (stored.references == 0) storedChunks.remove(digest)
+            }
+        }
     }
 
     private fun CheckpointRow.toWireRow(): CheckpointMaterializedRow {
@@ -208,10 +244,13 @@ class SnapshotPackService @JvmOverloads constructor(
             .replace("%7E", "~")
     }
 
-    private data class StoredChunk(
+    private class StoredChunk(val chunk: SnapshotPackChunk, var references: Int = 0)
+
+    private data class DeliveryGrant(
         val identity: SnapshotPackIdentity,
         val generation: String,
         val expiresAt: Instant,
-        val chunk: SnapshotPackChunk,
+        val token: String,
+        val digests: Set<String>,
     )
 }
