@@ -3,6 +3,7 @@ package dev.maayo.spring
 import com.fasterxml.jackson.databind.JsonNode
 import dev.maayo.spring.api.Cursor
 import dev.maayo.spring.api.Mutation
+import dev.maayo.spring.jpa.MaayoMutationJpaRepository
 import dev.maayo.spring.test.TestApplication
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -17,6 +18,7 @@ import org.springframework.context.annotation.Bean
 import org.springframework.core.io.ClassPathResource
 import org.springframework.core.io.FileSystemResource
 import org.springframework.core.io.Resource
+import org.springframework.http.HttpStatus
 import org.springframework.http.MediaType
 import org.springframework.http.ResponseEntity
 import org.springframework.web.bind.annotation.GetMapping
@@ -24,6 +26,7 @@ import org.springframework.web.bind.annotation.PathVariable
 import org.springframework.web.bind.annotation.PostMapping
 import org.springframework.web.bind.annotation.RequestBody
 import org.springframework.web.bind.annotation.RestController
+import org.springframework.web.server.ResponseStatusException
 import java.io.IOException
 import java.io.UncheckedIOException
 import java.nio.file.Files
@@ -68,7 +71,7 @@ class BrowserReplicaIntegrationTest {
     @LocalServerPort var port: Int = 0
 
     @Test
-    fun `Chromium installs the Spring v2 snapshot and continues from its compound cursor`(@TempDir temp: Path) {
+    fun `Chromium installs a Spring v2 snapshot and recovers after its old log is archived`(@TempDir temp: Path) {
         val seeded = repository.insertOrRead(snapshotMutations + listOf(staleUpdate, tailMutation))
         val expectedCursor = fixture.snapshot().throughCursor
         assertEquals(1, seeded.map { it.receivedAt }.distinct().size, "Fixture must span a tied receipt timestamp")
@@ -94,13 +97,20 @@ class BrowserReplicaIntegrationTest {
             assertTrue(report.path("ok").asBoolean(), report.path("error").asText())
             assertEquals(expectedCursor.lastMutationId, report.path("snapshotCursor").path("lastMutationId").asText())
             assertEquals(expectedCursor.lastReceivedAt, report.path("snapshotCursor").path("lastReceivedAt").asText())
-            val replay = repository.findChanges(CHANNEL, Instant.parse(expectedCursor.lastReceivedAt), expectedCursor.lastMutationId, 3)
-            assertEquals(listOf(staleUpdate.id, tailMutation.id, report.path("editId").asText()), replay.map { it.mutation.id })
-            val saved = replay.last()
+            val recovery = report.path("recovery")
+            val retained = repository.findChanges(CHANNEL, null, null, 5)
+            assertEquals(
+                listOf(staleUpdate.id, tailMutation.id, report.path("editId").asText(), recovery.path("editId").asText()),
+                retained.map { it.mutation.id },
+            )
+            val saved = retained[2]
             assertEquals(report.path("editId").asText(), saved.mutation.id)
             assertEquals("student-offline", saved.mutation.entityId)
             assertEquals(saved.receivedAt.toString(), report.path("finalCursor").path("lastReceivedAt").asText())
-            println("Spring/Chromium snapshot and replay: $report")
+            val recoveredEdit = retained.last()
+            assertEquals("student-returning", recoveredEdit.mutation.entityId)
+            assertEquals(recoveredEdit.receivedAt.toString(), recovery.path("cursor").path("lastReceivedAt").asText())
+            println("Spring/Chromium snapshot, replay, and retained-log recovery: $report")
         } finally {
             val workers = browser.descendants().toList()
             browser.destroy()
@@ -132,14 +142,19 @@ class BrowserReplicaIntegrationTest {
     @TestConfiguration(proxyBeanMethods = false)
     class FixtureConfiguration {
         @Bean
-        fun browserFixture(repository: MaayoRepository) = BrowserFixture(repository)
+        fun browserFixture(repository: MaayoRepository, jpa: MaayoMutationJpaRepository) = BrowserFixture(repository, jpa)
 
         @Bean
         fun checkpointProvider(fixture: BrowserFixture) = object : CheckpointProvider {
             override fun createCheckpoint(request: CheckpointRequest): CheckpointSnapshot {
                 require(request.channel == CHANNEL)
-                return fixture.snapshot()
+                return fixture.serveCheckpoint()
             }
+
+            override fun readRetainedChanges(
+                request: CheckpointReplayRequest,
+                load: () -> List<SavedMutation>,
+            ): RetainedReplay = fixture.readRetainedChanges(request.afterCursor, load)
         }
 
         @Bean
@@ -160,8 +175,13 @@ class BrowserReplicaIntegrationTest {
     }
 
     @RestController
-    class BrowserFixture(private val repository: MaayoRepository) {
+    class BrowserFixture(
+        private val repository: MaayoRepository,
+        private val jpa: MaayoMutationJpaRepository,
+    ) {
         val completed = CompletableFuture<JsonNode>()
+        private var archivedSnapshot: CheckpointSnapshot? = null
+        private var checkpointUnavailable = false
         private val root = Path.of(System.getProperty("maayo.repository.root"))
         private val assets = mapOf(
             "scenario.js" to ClassPathResource("browser-replica.mjs"),
@@ -170,7 +190,18 @@ class BrowserReplicaIntegrationTest {
             "dexie.js" to FileSystemResource(root.resolve("packages/client/node_modules/dexie/dist/dexie.mjs")),
         )
 
+        @Synchronized
+        fun serveCheckpoint(): CheckpointSnapshot {
+            if (checkpointUnavailable) {
+                checkpointUnavailable = false
+                throw ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Fixture checkpoint temporarily unavailable")
+            }
+            return snapshot()
+        }
+
+        @Synchronized
         fun snapshot(): CheckpointSnapshot {
+            archivedSnapshot?.let { return it }
             val stored = repository.findChanges(CHANNEL, null, null, 2)
             check(stored.map { it.mutation.id } == snapshotMutations.map { it.id })
             return CheckpointSnapshot(
@@ -188,6 +219,32 @@ class BrowserReplicaIntegrationTest {
                     )
                 },
             )
+        }
+
+        @Synchronized
+        fun readRetainedChanges(after: Cursor?, load: () -> List<SavedMutation>): RetainedReplay {
+            val floor = archivedSnapshot?.throughCursor
+            if (floor != null) {
+                val floorTime = Instant.parse(floor.lastReceivedAt)
+                val afterTime = after?.lastReceivedAt?.let(Instant::parse)
+                if (afterTime == null || afterTime < floorTime ||
+                    (afterTime == floorTime && after.lastMutationId.orEmpty() < floor.lastMutationId.orEmpty())
+                ) return RetainedReplay.CheckpointRequired(floor)
+            }
+            return RetainedReplay.Available(load())
+        }
+
+        @Synchronized
+        @PostMapping("/browser-fixture/archive")
+        fun archive(): Cursor {
+            check(archivedSnapshot == null)
+            val snapshot = snapshot()
+            val archived = jpa.findAllByMaayoIdIn(snapshotMutations.map { it.id })
+            check(archived.size == snapshotMutations.size)
+            jpa.deleteAllByIdInBatch(archived.map { checkNotNull(it.id) })
+            archivedSnapshot = snapshot
+            checkpointUnavailable = true
+            return snapshot.throughCursor
         }
 
         @GetMapping("/browser-fixture", produces = [MediaType.TEXT_HTML_VALUE])

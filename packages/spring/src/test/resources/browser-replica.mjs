@@ -1,12 +1,13 @@
 import { enqueue, installSnapshotPackFromHttp, openDatabase, SyncEngine } from '@maayo/client';
 
+const channel = 'org:browser/term:一';
+const tables = { Student: 'id' };
+
 function check(condition, message) {
   if (!condition) throw new Error(message);
 }
 
 async function installAndReplay() {
-  const channel = 'org:browser/term:一';
-  const tables = { Student: 'id' };
   const dbName = `maayo-spring-browser-${crypto.randomUUID()}`;
   const db = openDatabase(dbName, tables);
   const students = db.table('Student');
@@ -72,9 +73,110 @@ async function installAndReplay() {
   }
 }
 
+async function recoverAfterArchive() {
+  const archived = await fetch('/browser-fixture/archive', { method: 'POST' });
+  check(archived.ok, `Could not archive the Spring test log: HTTP ${archived.status}`);
+  const floor = await archived.json();
+  const dbName = `maayo-spring-returning-${crypto.randomUUID()}`;
+  const db = openDatabase(dbName, tables);
+  const students = db.table('Student');
+  const browserFetch = globalThis.fetch;
+  let engine;
+  try {
+    const oldCursor = { lastMutationId: 'archived-local-cursor', lastReceivedAt: '2025-09-01T00:00:00Z' };
+    await db._cursors.put({ channel, ...oldCursor });
+    await students.put({ id: 'removed-before-retention', name: 'Expired copy' });
+    const edit = await enqueue(db, {
+      channel, entityType: 'Student', entityId: 'student-returning', op: 'CREATE',
+      payload: { name: 'Edited during offline period' }, authorIdentityId: 'browser-fixture',
+    });
+
+    const requests = [];
+    globalThis.fetch = async (input, init) => {
+      const url = new URL(input, location.origin);
+      const response = await browserFetch(input, init);
+      const { pathname, searchParams } = url;
+      const request = { pathname, status: response.status };
+      if (pathname === '/sync/changes') {
+        request.conditional = new Headers(init.headers).has('If-None-Match');
+        request.lastMutationId = searchParams.get('lastMutationId');
+        request.lastReceivedAt = searchParams.get('since');
+        if (response.status === 409) {
+          const conflict = await response.clone().json();
+          check(conflict.code === 'CHECKPOINT_REQUIRED' && conflict.channel === channel
+            && conflict.retainedLogFloor.lastMutationId === floor.lastMutationId
+            && conflict.retainedLogFloor.lastReceivedAt === floor.lastReceivedAt, 'Unexpected retained-log conflict');
+        }
+      }
+      if (pathname === '/sync/checkpoint') {
+        request.conditional = new Headers(init.headers).has('If-None-Match');
+        request.version = searchParams.get('checkpointVersion');
+        request.receiptBeforeActivation = (await db._outbox.get(edit.id))?.syncedAt;
+        check(await students.get('removed-before-retention'), 'Previous replica changed before checkpoint activation');
+      }
+      requests.push(request);
+      return response;
+    };
+
+    engine = new SyncEngine({
+      baseUrl: location.origin, dbName, tables, channels: [channel],
+      authHeaders: () => ({ 'If-None-Match': '"cached-checkpoint"' }),
+      checkpoint: {
+        projectionKey: 'reader + fixture', expectedProjectionRevision: 'grants:1',
+        supportedSchemaVersion: 'browser-v1', replaceEntityTypes: ['Student'],
+      },
+    });
+    await engine.sync();
+    check(requests[1]?.status === 409, `Spring accepted the archived cursor: ${JSON.stringify(requests)}`);
+    check(engine.status === 'error', 'An unavailable checkpoint must fail the sync cycle');
+    const failedCursor = await db._cursors.get(channel);
+    const failedOutbox = await db._outbox.get(edit.id);
+    check(await students.count() === 1 && await students.get('removed-before-retention')
+      && failedCursor.lastMutationId === oldCursor.lastMutationId
+      && failedCursor.lastReceivedAt === oldCursor.lastReceivedAt, 'Failed recovery altered the previous replica or cursor');
+    check(failedOutbox?.syncedAt && failedOutbox.payload === edit.payload,
+      'Failed recovery lost the queued edit or its acknowledgement');
+    await engine.sync();
+    check(engine.status === 'idle', `Automatic retention recovery ended with status ${engine.status}`);
+    check(requests.map(request => `${request.pathname}:${request.status}`).join(',') === [
+      '/sync/mutations:200', '/sync/changes:409', '/sync/checkpoint:503',
+      '/sync/changes:409', '/sync/checkpoint:200',
+      '/sync/changes:200', '/sync/changes:200', '/sync/changes:200', '/sync/changes:200',
+    ].join(','), `Unexpected recovery sequence: ${JSON.stringify(requests)}`);
+    check(requests[1].conditional && requests[1].lastMutationId === oldCursor.lastMutationId
+      && requests[1].lastReceivedAt === oldCursor.lastReceivedAt, 'First pull did not attempt the old cursor');
+    const checkpointRequest = requests[4];
+    check([requests[2], checkpointRequest].every(request => request.version === '2' && request.conditional === false),
+      'Recovery must request an unconditional v2 checkpoint');
+    check(requests[5].lastMutationId === floor.lastMutationId && requests[5].lastReceivedAt === floor.lastReceivedAt,
+      'Recovery skipped the checkpoint compound cursor');
+    const cursor = await db._cursors.get(channel);
+    const history = await db._history.get(edit.id);
+    check(cursor.lastMutationId === edit.id && cursor.lastReceivedAt === checkpointRequest.receiptBeforeActivation
+      && history?.source === 'local' && history.receivedAt === cursor.lastReceivedAt && await db._outbox.count() === 0,
+      'Recovery did not keep the original acknowledgement and drain the outbox');
+    check(!(await students.get('removed-before-retention')) && (await students.get('student-tail'))?.name === 'Remote tail'
+      && (await students.get('student-1'))?.name === 'Zoë' && (await students.get('student-2'))?.name === 'Ada',
+      'Recovered replica differs from the checkpoint plus retained tail');
+    const count = requests.length;
+    await engine.sync();
+    const repeated = await db._cursors.get(channel);
+    check(engine.status === 'idle' && repeated.lastMutationId === cursor.lastMutationId
+      && repeated.lastReceivedAt === cursor.lastReceivedAt && requests.length === count + 1
+      && requests[count].pathname === '/sync/changes' && requests[count].status === 200,
+      'A repeat sync sent the edit or moved the cursor again');
+    return { cursor, editId: edit.id, requests };
+  } finally {
+    globalThis.fetch = browserFetch;
+    engine?.stop();
+    await db.delete();
+  }
+}
+
 let report;
 try {
-  report = await installAndReplay();
+  const pack = await installAndReplay();
+  report = { ...pack, recovery: await recoverAfterArchive() };
 } catch (error) {
   report = { ok: false, error: error.stack ?? String(error) };
 }
