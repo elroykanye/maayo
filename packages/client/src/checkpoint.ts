@@ -9,8 +9,9 @@ import type {
 } from '@maayo/protocol';
 import type { Table } from 'dexie';
 import {
-  assertReplicaGeneration, isRetiredProjection, readReplicaGeneration, ReplicaChangedError, type CursorRow, type HistoryRow,
-  type LwwWinnerRow, type MaayoDatabase, type ReplicaGeneration,
+  assertNotInternalStore, assertReplicaGeneration, excludeLocalHistory, isReplicaEntityTable,
+  isRetiredProjection, normalizeRemoteHistoryLimit, readReplicaGeneration, ReplicaChangedError,
+  type CursorRow, type HistoryRow, type LwwWinnerRow, type MaayoDatabase, type ReplicaGeneration,
 } from './database';
 
 export { CHECKPOINT_PROTOCOL_VERSION };
@@ -113,10 +114,16 @@ async function installCheckpointChunksCore(
   const metrics: VerifiedCheckpointInstallMetric[] = [];
   let phaseStarted = nowMs();
 
+  validateCheckpointTables(options.replaceEntityTypes, options.metaTable);
   const replaceEntityTypes = new Set(options.replaceEntityTypes);
   const incomingOwnedRows: string[] = [];
   const incomingEntityTypes = new Set<string>();
   for (const chunk of chunks) {
+    for (const metadata of chunk.mergeMetadata) {
+      if (!replaceEntityTypes.has(metadata.entityType)) {
+        throw new Error(`Checkpoint metadata type is not configured for replacement: ${metadata.entityType}`);
+      }
+    }
     for (const row of chunk.rows) {
       if (!replaceEntityTypes.has(row.entityType)) {
         throw new Error(`Checkpoint entity type is not configured for replacement: ${row.entityType}`);
@@ -199,7 +206,7 @@ async function installCheckpointChunksCore(
     if (metaTable) {
       const otherOwnedRows = new Set(otherCursors.flatMap((cursor) => cursor.checkpointRows ?? []));
       const existingMetaKeys = clearWholeTables
-        ? await metaTable.toCollection().primaryKeys() as string[]
+        ? await metadataKeysForTables(db, metaTable, replaceEntityTypes)
         : previousOwnedRows
             .filter((key) => !otherOwnedRows.has(key))
             .map(parseCheckpointEntityKey)
@@ -246,6 +253,19 @@ function nowMs(): number {
   return globalThis.performance?.now() ?? Date.now();
 }
 
+export function validateCheckpointTables(
+  entityTypes: readonly string[],
+  metaTable: string | undefined,
+  policyMetaTable?: string,
+): void {
+  if (metaTable !== undefined) assertNotInternalStore(metaTable);
+  for (const entityType of entityTypes) {
+    if (!isReplicaEntityTable(entityType, [metaTable, policyMetaTable])) {
+      throw new Error(`Cannot configure ${entityType} as a replica entity table`);
+    }
+  }
+}
+
 /** Remove a working set or reset a changed authorization projection, preserving the local outbox. */
 export async function evictCheckpointChannel(
   db: MaayoDatabase,
@@ -254,6 +274,7 @@ export async function evictCheckpointChannel(
   metaTableName?: string,
   projectionChange?: { key: string; revision?: string; generation: ReplicaGeneration },
 ): Promise<void> {
+  validateCheckpointTables(replaceEntityTypes, metaTableName);
   const tables = new Map<string, Table<Record<string, unknown>, string>>();
   for (const entityType of replaceEntityTypes) tables.set(entityType, db.table(entityType));
   const metaTable = metaTableName
@@ -280,7 +301,10 @@ export async function evictCheckpointChannel(
       // A shared row can contain a value written by the prior projection. Legacy
       // ownership and bounded history can also miss rows entirely.
       for (const table of tables.values()) await table.clear();
-      await metaTable?.clear();
+      if (metaTable) {
+        const keys = await metadataKeysForTables(db, metaTable, new Set(replaceEntityTypes));
+        if (keys.length > 0) await metaTable.bulkDelete(keys);
+      }
       await db._history.bulkDelete(remoteHistory.map((row) => row.id));
       await db._cursors.bulkPut(otherCursors.map((row) => ({
         ...row,
@@ -378,10 +402,26 @@ function normalizeRow(row: CheckpointRow): Record<string, unknown> {
   return { ...row.payload, id: row.entityId };
 }
 
+async function metadataKeysForTables(
+  db: MaayoDatabase,
+  table: Table<Record<string, unknown>, string>,
+  entityTypes: ReadonlySet<string>,
+): Promise<string[]> {
+  const replaced = [...entityTypes].map((name) => `${name}:`);
+  const protectedPrefixes = db.tables
+    .map(({ name }) => name)
+    .filter((name) => !entityTypes.has(name) && isReplicaEntityTable(name, [table.name]))
+    .map((name) => `${name}:`);
+  const keys = await table.toCollection().primaryKeys();
+  return keys.filter((key) => typeof key === 'string'
+    && replaced.some((prefix) => key.startsWith(prefix))
+    && !protectedPrefixes.some((prefix) => key.startsWith(prefix)));
+}
+
 function normalizeMergeMetadata(item: CheckpointMergeMetadata): Record<string, unknown> {
   return {
-    key: `${item.entityType}:${item.entityId}`,
     ...item.value,
+    key: `${item.entityType}:${item.entityId}`,
   };
 }
 
@@ -502,14 +542,11 @@ async function replaceRemoteHistory(
     .filter((row) => row.source === 'remote' && row.channel === channel)
     .map((row) => row.id);
   if (remoteIds.length > 0) await db._history.bulkDelete(remoteIds);
-  const limit = requestedLimit === Infinity
-    ? Infinity
-    : Math.max(0, Math.floor(requestedLimit ?? 500));
-  const mutations = limit === Infinity
-    ? (remoteHistory ?? [])
-    : (remoteHistory ?? []).slice(-limit);
+  const limit = normalizeRemoteHistoryLimit(requestedLimit);
+  if (limit === 0) return;
+  const mutations = excludeLocalHistory(remoteHistory ?? [], all).slice(-limit);
   const receivedAt = new Date().toISOString();
-  const rows: HistoryRow[] = mutations.map((mutation) => ({ ...mutation, receivedAt, source: 'remote' }));
+  const rows: HistoryRow[] = mutations.map((mutation) => ({ ...mutation, channel, receivedAt, source: 'remote' }));
   if (rows.length > 0) await db._history.bulkPut(rows);
 }
 

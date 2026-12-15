@@ -21,9 +21,11 @@ import { fetchWithTimeout } from './transport';
 import {
   evictCheckpointChannel,
   installCheckpoint,
+  validateCheckpointTables,
   type CheckpointEnvelope,
   type CheckpointInstallOptions,
 } from './checkpoint';
+import { POLICY_APPLY_OPTIONS, type PolicyApplyHook } from './policies';
 import { WorkingSetRegistry, type WorkingSetDescriptor } from './working-set';
 
 export type SyncPhase =
@@ -156,6 +158,10 @@ export class SyncEngine {
   private _initializingWorkingSets = true;
 
   constructor(private readonly config: SyncConfig) {
+    if (config.checkpoint) {
+      const policy = (config.applyMutation as PolicyApplyHook | undefined)?.[POLICY_APPLY_OPTIONS];
+      validateCheckpointTables(config.checkpoint.replaceEntityTypes, config.checkpoint.metaTable, policy?.metaTable);
+    }
     this.db = openDatabase(config.dbName, config.tables, config.migrations);
     this._coordinator = new TabCoordinator(config.dbName);
     this.workingSets = new WorkingSetRegistry({
@@ -514,6 +520,7 @@ export class SyncEngine {
         signal,
         softDelete: this.config.softDelete,
         applyMutation: this.config.applyMutation,
+        checkpointMetaTable: this.config.checkpoint?.metaTable,
         onApplied: this.config.onApplied,
         expectedGeneration: prepared.generation,
         projection: prepared.projectionKey === undefined ? undefined : {

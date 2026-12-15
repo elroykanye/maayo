@@ -41,7 +41,7 @@
  * rows, so spreading a row into a payload can never leak merge metadata.
  */
 import type { Mutation, SyncPolicy } from '@maayo/protocol';
-import type { MaayoDatabase } from './database';
+import { assertNotInternalStore, DEFAULT_POLICY_META_TABLE, isReplicaEntityTable, type MaayoDatabase } from './database';
 import type { ApplyMutationHook, ApplyOutcome } from './pull';
 
 // --- persisted bookkeeping ----------------------------------------------------
@@ -439,10 +439,12 @@ export type PolicyApplyHook = ApplyMutationHook & {
  * entity's declared policy. See the module doc for wiring and semantics.
  */
 export function policyApply(opts: PolicyApplyOptions): PolicyApplyHook {
-  const metaTableName = opts.metaTable ?? '_syncmeta';
+  const metaTableName = opts.metaTable ?? DEFAULT_POLICY_META_TABLE;
+  assertNotInternalStore(metaTableName);
   const systemAuthor = opts.systemAuthorId ?? SYSTEM_AUTHOR;
 
   const hook: ApplyMutationHook = async (db: MaayoDatabase, mutation: Mutation): Promise<ApplyOutcome> => {
+    if (!isReplicaEntityTable(mutation.entityType, [metaTableName])) return 'skipped';
     let table;
     try {
       table = db.table<Record<string, unknown>, string>(mutation.entityType);

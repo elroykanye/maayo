@@ -173,6 +173,11 @@ throws instead of silently reusing the wrong schema.
 
 ### Built-in tables
 
+Maayo owns the schemas for `_outbox`, `_cursors`, and `_history`. Keep them out
+of application schema and migration store declarations. Pulled changes only
+materialize entity data. Keep merge metadata in its own table outside checkpoint
+replacement lists, including when using a custom metadata table name.
+
 | Table | Key | Indexes | Description |
 |-------|-----|---------|-------------|
 | `_outbox` | `id` | `channel, entityType, entityId, clientTs` | Pending mutations |
