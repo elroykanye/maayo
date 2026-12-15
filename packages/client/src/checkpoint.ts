@@ -27,6 +27,7 @@ export interface CheckpointInstallOptions {
   expectedChannel: string;
   expectedProjectionKey: string;
   expectedProjectionRevision?: string;
+  /** Pin the version of regular checkpoint responses. Snapshot packs negotiate separately. */
   supportedProtocolVersion?: CheckpointProtocolVersion;
   supportedSchemaVersion: string;
   /** Entity tables whose prior checkpoint materialization is replaced. */

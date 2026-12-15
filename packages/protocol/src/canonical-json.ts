@@ -7,4 +7,3 @@ export function canonicalJson(value: unknown, version: 1 | 2): string {
   else keys.sort();
   return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalJson(object[key], version)}`).join(',')}}`;
 }
-
