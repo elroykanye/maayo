@@ -54,7 +54,7 @@ export interface SyncTelemetryEvent {
   terminalState?: SyncStatus;
 }
 
-export interface CheckpointSyncConfig extends Omit<CheckpointInstallOptions, 'expectedChannel' | 'expectedProjectionKey'> {
+export interface CheckpointSyncConfig extends Omit<CheckpointInstallOptions, 'expectedChannel' | 'expectedProjectionKey' | 'signal'> {
   /** Must partition by every auth/projection input that can change visible rows. */
   projectionKey: string | ((channel: string) => string | Promise<string>);
   /** Optional ETag reuse hook; return a known checkpoint validator for this channel/projection. */
@@ -670,6 +670,7 @@ export class SyncEngine {
     const transactionStart = performance.now();
     await installCheckpoint(this.db, envelope, {
       ...config,
+      signal,
       expectedChannel: channel,
       expectedProjectionKey: projectionKey,
       expectedProjectionRevision: projectionRevision,
