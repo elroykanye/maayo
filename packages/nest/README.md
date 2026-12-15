@@ -150,18 +150,33 @@ invalid cursors return `400`. A continuation against a store without `findChange
 
 ### `ChannelAuthorizer` interface
 
+Apply your authentication guard to the Maayo routes so it verifies the token
+and sets `req.user` before authorization runs. This example uses the authenticated
+domain identity as `authorIdentityId` and grants access to the named channel and
+its slash-delimited descendants.
+
 ```ts
 import { Injectable } from '@nestjs/common';
 import type { ChannelAuthorizer } from '@maayo/nest';
 
 @Injectable()
 export class JwtChannelAuthorizer implements ChannelAuthorizer {
-  canPush(req: unknown, channel: string) {
-    const user = (req as any).user;
-    return user?.grants?.some((g: string) => channel.startsWith(g)) ?? false;
+  resolveAuthorIdentityId(req: unknown) {
+    return this.user(req)?.id ?? null;
   }
+
+  canPush(req: unknown, channel: string) {
+    return this.canPull(req, channel);
+  }
+
   canPull(req: unknown, channel: string) {
-    return this.canPush(req, channel);
+    return this.user(req)?.grants?.some(
+      (grant) => channel === grant || channel.startsWith(`${grant}/`),
+    ) ?? false;
+  }
+
+  private user(req: unknown) {
+    return (req as { user?: { id: string; grants?: string[] } } | undefined)?.user;
   }
 }
 ```

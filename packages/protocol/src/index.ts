@@ -71,3 +71,4 @@ export {
 } from './errors';
 
 export { canonicalJson } from './canonical-json';
+export { INVALID_MUTATION, INVALID_MUTATION_PAYLOAD, readMutationBatch, validateMutation } from './mutation-validation';
