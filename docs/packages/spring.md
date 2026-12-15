@@ -210,10 +210,11 @@ Both properties have defaults — zero YAML is needed for the common case.
 
 ## JPA schema (when using the built-in JPA adapter)
 
-For production, manage the table with Flyway or Liquibase rather than relying on `ddl-auto`:
+For production, manage the tables with Flyway or Liquibase. The auto-configured JPA
+adapter needs `maayo_replay_clock` to order mutation receipts by commit:
 
 ```sql
-CREATE TABLE maayo_mutation (
+CREATE TABLE maayo_mutations (
     id                 BIGSERIAL    PRIMARY KEY,
     maayo_id           VARCHAR(26)  NOT NULL UNIQUE,
     channel            VARCHAR(255) NOT NULL,
@@ -223,12 +224,20 @@ CREATE TABLE maayo_mutation (
     payload            TEXT         NOT NULL,
     author_identity_id VARCHAR(255) NOT NULL,
     device_id          VARCHAR(255) NOT NULL,
-    client_ts          VARCHAR(30)  NOT NULL,
+    client_ts          TIMESTAMP(6) WITH TIME ZONE NOT NULL,
     parent_ids         TEXT         NOT NULL DEFAULT '[]',
-    received_at        TIMESTAMP    NOT NULL
+    received_at        TIMESTAMP(6) WITH TIME ZONE NOT NULL
 );
 
-CREATE INDEX idx_maayo_channel_received_id ON maayo_mutation (channel, received_at, maayo_id);
+CREATE INDEX idx_maayo_channel_received_id ON maayo_mutations (channel, received_at, maayo_id);
+
+CREATE TABLE maayo_replay_clock (
+    id                 INTEGER      PRIMARY KEY,
+    last_received_at   TIMESTAMP(6) WITH TIME ZONE
+);
+
+INSERT INTO maayo_replay_clock (id, last_received_at)
+SELECT 1, MAX(received_at) FROM maayo_mutations;
 ```
 
 The logical schema works across SQL databases, but this DDL uses PostgreSQL-style identity syntax;
@@ -236,9 +245,30 @@ adapt identity and timestamp types in host-managed MySQL, SQLite, or H2 migratio
 adapter translates PostgreSQL/H2 SQLSTATE `23505` and MySQL/MariaDB error `1062` to the typed
 duplicate conflict without treating other integrity violations as duplicates.
 
+On an existing deployment, pause writers and log archival while applying the migration.
+Add and seed `maayo_replay_clock` as shown above, and keep microsecond precision on both
+receipt columns. If you have already archived higher receipts, initialize clock row `1`
+with the highest receipt ever issued. Resume writers and archival after all Spring writers
+use the new adapter. Keep the clock row during future archival. When Hibernate creates an
+empty clock table in development, the first append seeds it from the current log. Existing
+cursors keep the same timestamp and mutation-ID format.
+
+The built-in adapter holds a row lock until its batch commits. A new batch always gets
+a receipt later than the last committed batch, even when
+the system clock stalls or moves backward. Duplicates keep their stored receipt. This
+serializes appends within a database while reads can run concurrently. For manual
+`JpaMaayoRepository` wiring, pass the matching `EntityManagerFactory` and JPA
+`PlatformTransactionManager` to enable the same behavior. When configuring the persistence
+unit manually, include `dev.maayo.spring.replay` in its entity scan.
+
 ---
 
 ## Testing
+
+Spring CI runs the PostgreSQL replay integration test against a disposable database.
+To run it locally, set `MAAYO_TEST_POSTGRES_URL` to an empty test database and provide
+`MAAYO_TEST_POSTGRES_USER` and `MAAYO_TEST_POSTGRES_PASSWORD` if needed. The test
+creates and drops tables in that database.
 
 ```kotlin
 @SpringBootTest
