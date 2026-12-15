@@ -40,6 +40,7 @@ dependencies {
     testImplementation("org.springframework.boot:spring-boot-starter-web:$springBootVersion")
     testImplementation("org.springframework.boot:spring-boot-starter-data-jpa:$springBootVersion")
     testImplementation("com.h2database:h2:2.3.232")
+    testRuntimeOnly("org.postgresql:postgresql:42.7.14")
     testImplementation("com.fasterxml.jackson.module:jackson-module-kotlin:$jacksonVersion")
 }
 
