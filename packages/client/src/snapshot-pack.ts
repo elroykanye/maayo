@@ -8,6 +8,7 @@ import {
   type SnapshotPackManifest,
 } from '@maayo/protocol';
 import { readReplicaGeneration, type MaayoDatabase } from './database';
+import { fetchWithTimeout } from './transport';
 import {
   CHECKPOINT_PROTOCOL_VERSION,
   installVerifiedCheckpointChunks,
@@ -53,6 +54,8 @@ export interface SnapshotPackHttpOptions extends SnapshotPackInstallOptions {
   tenantId: string;
   headers?: Record<string, string> | (() => Record<string, string> | Promise<Record<string, string>>);
   fetch?: typeof globalThis.fetch;
+  /** Deadline for each manifest or chunk response, including its body. Defaults to 30 seconds. */
+  requestTimeoutMs?: number;
   signal?: AbortSignal;
 }
 
@@ -66,9 +69,10 @@ export async function installSnapshotPackFromHttp(
   const headers = typeof options.headers === 'function' ? await options.headers() : (options.headers ?? {});
   const manifestUrl = new URL(`${options.baseUrl.replace(/\/$/, '')}/sync/snapshot-packs/manifest`);
   manifestUrl.searchParams.set('channel', options.expectedChannel);
-  const manifestResponse = await fetcher(manifestUrl, { headers, signal: options.signal });
-  if (!manifestResponse.ok) throw new Error(`Snapshot manifest request failed: ${manifestResponse.status}`);
-  const body: unknown = await manifestResponse.json();
+  const body = await fetchWithTimeout<unknown>(manifestUrl, { headers, signal: options.signal }, async (response) => {
+    if (!response.ok) throw new Error(`Snapshot manifest request failed: ${response.status}`);
+    return response.json();
+  }, options.requestTimeoutMs, fetcher);
   if (!isSnapshotPackManifest(body)) throw new Error('Invalid snapshot pack manifest');
   const manifest = structuredClone(body);
   if (manifest.identity.tenantId !== options.tenantId) throw new Error('Snapshot pack tenant mismatch');
@@ -77,9 +81,10 @@ export async function installSnapshotPackFromHttp(
     chunkUrl.searchParams.set('channel', options.expectedChannel);
     if (!manifest.deliveryToken) throw new Error('Snapshot pack manifest has no delivery token');
     chunkUrl.searchParams.set('token', manifest.deliveryToken);
-    const response = await fetcher(chunkUrl, { headers, signal });
-    if (!response.ok) throw new Error(`Snapshot chunk request failed: ${response.status}`);
-    return response.json() as Promise<SnapshotPackChunk>;
+    return fetchWithTimeout<SnapshotPackChunk>(chunkUrl, { headers, signal }, async (response) => {
+      if (!response.ok) throw new Error(`Snapshot chunk request failed: ${response.status}`);
+      return response.json();
+    }, options.requestTimeoutMs, fetcher);
   }, { ...options, expectedGeneration }, options.signal);
   return manifest;
 }
