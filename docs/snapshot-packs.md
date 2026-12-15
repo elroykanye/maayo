@@ -86,7 +86,9 @@ unreadable ones. If a download fails, the client cancels the other requests
 from that attempt. Cache failures do not block a valid pack. The client
 installs the complete generation in one IndexedDB transaction. `_outbox`
 stays outside that transaction, so a failed activation leaves the prior
-replica and cursor intact.
+replica and cursor intact. Pass an `AbortSignal` to cancel an in-progress
+installation. Cancellation during activation rolls back the IndexedDB
+transaction while it is still open.
 
 Activation keeps the generation atomic while making its internal work bounded: each acquired chunk is verified once before activation, entity writes use chunk-sized `bulkPut` calls, and the cursor is committed last in the same transaction. The installer does not flatten the pack or construct and hash a second monolithic checkpoint. `onPhase` reports post-commit timings for acquisition, verification, planning, deletion, writes, metadata, history, cursor, and commit; observer errors cannot change committed state. Acquisition includes per-chunk verification. The verification phase reports the manifest and complete-pack checks.
 

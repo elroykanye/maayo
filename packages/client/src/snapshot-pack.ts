@@ -57,7 +57,6 @@ export interface SnapshotPackHttpOptions extends SnapshotPackInstallOptions {
   fetch?: typeof globalThis.fetch;
   /** Deadline for each manifest or chunk response, including its body. Defaults to 30 seconds. */
   requestTimeoutMs?: number;
-  signal?: AbortSignal;
 }
 
 class SnapshotPackHttpError extends SyncHttpError {
@@ -103,7 +102,7 @@ export async function installSnapshotPack(
   input: SnapshotPackManifest,
   fetchChunk: SnapshotChunkFetcher,
   options: SnapshotPackInstallOptions,
-  signal?: AbortSignal,
+  signal: AbortSignal | undefined = options.signal,
 ): Promise<void> {
   signal?.throwIfAborted();
   // Transport and cache callbacks may retain their inputs across asynchronous work.
@@ -135,7 +134,7 @@ export async function installSnapshotPack(
     projectionKey: manifest.identity.projectionKey,
     projectionRevision: manifest.identity.projectionRevision,
     throughCursor: manifest.identity.throughCursor,
-  }, chunks, { ...options, expectedGeneration, supportedProtocolVersion: CHECKPOINT_PROTOCOL_VERSION });
+  }, chunks, { ...options, signal, expectedGeneration, supportedProtocolVersion: CHECKPOINT_PROTOCOL_VERSION });
   for (const metric of activationMetrics) {
     events.push(phaseEvent(metric.phase, metric.durationMs, chunks));
   }
