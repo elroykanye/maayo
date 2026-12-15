@@ -1,0 +1,72 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import 'fake-indexeddb/auto';
+import { openDatabase, pull, SyncEngine } from '../index';
+
+const channel = 'org:1';
+const previous = { lastMutationId: 'm-2', lastReceivedAt: '2026-12-01T00:00:00.000001Z' };
+const next = { ...previous, lastMutationId: 'm-3' };
+const request = { channel, baseUrl: 'https://sync.example.test' };
+const mutation = {
+  id: 'm-3', channel, entityType: 'Student', entityId: 's-1', op: 'UPDATE',
+  payload: '{"name":"New"}', authorIdentityId: 'u-1', deviceId: 'server',
+  clientTs: '2026-12-01T00:00:01Z', parentIds: [],
+};
+
+describe('replay cursor progress', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it.each([
+    ['the same instant with a different spelling', { ...previous, lastReceivedAt: '2026-12-01T01:00:00.000001+01:00' }],
+    ['an earlier instant', { ...next, lastReceivedAt: '2026-12-01T00:00:00Z' }],
+    ['an earlier ID at a tied instant', { ...previous, lastMutationId: 'm-1' }],
+    ['an incomplete cursor', { ...next, lastReceivedAt: null }],
+  ] as const)('preserves local state if a continuing page returns %s', async (_case, cursor) => {
+    const db = openDatabase(crypto.randomUUID(), { Student: 'id' });
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async () => Response.json({
+      channel, mutations: [mutation], cursor, hasMore: true,
+    })));
+    try {
+      await db.table('Student').put({ id: 's-1', name: 'Previous' });
+      await db._cursors.put({ channel, ...previous });
+      await expect(pull(db, request)).rejects.toThrow('Replay continuation cursor did not advance');
+      expect(await db.table('Student').get('s-1')).toEqual({ id: 's-1', name: 'Previous' });
+      expect(await db._cursors.get(channel)).toEqual({ channel, ...previous });
+      expect(await db._history.count()).toBe(0);
+    } finally {
+      await db.delete();
+    }
+  });
+
+  it('accepts an advancing tied ID and an unchanged terminal cursor', async () => {
+    const db = openDatabase(crypto.randomUUID(), { Student: 'id' });
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ channel, mutations: [mutation], cursor: next, hasMore: true }))
+      .mockResolvedValueOnce(Response.json({ channel, mutations: [], cursor: next, hasMore: false })));
+    try {
+      await db._cursors.put({ channel, ...previous });
+      await expect(pull(db, request)).resolves.toMatchObject({ cursor: next, hasMore: true });
+      await expect(pull(db, request)).resolves.toMatchObject({ cursor: next, hasMore: false });
+      expect(await db.table('Student').get('s-1')).toMatchObject({ name: 'New' });
+    } finally {
+      await db.delete();
+    }
+  });
+
+  it('stops the engine after a single non-advancing response', async () => {
+    vi.stubGlobal('navigator', { onLine: true });
+    const fetcher = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ channel, mutations: [], cursor: previous, hasMore: true }))
+      .mockRejectedValue(new Error('Unexpected extra pull'));
+    vi.stubGlobal('fetch', fetcher);
+    const engine = new SyncEngine({ baseUrl: request.baseUrl, channels: [channel], dbName: crypto.randomUUID() });
+    try {
+      await engine.db._cursors.put({ channel, ...previous });
+      await engine.sync();
+      expect(engine.status).toBe('error');
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    } finally {
+      engine.stop();
+      await engine.db.delete();
+    }
+  });
+});

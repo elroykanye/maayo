@@ -1,6 +1,7 @@
-import type { ChangesResponse, Mutation } from '@maayo/protocol';
+import type { ChangesResponse, Cursor, Mutation } from '@maayo/protocol';
 import { assertReplicaGeneration, type MaayoDatabase, type ReplicaGeneration } from './database';
 import { fetchWithTimeout } from './transport';
+import { compareInstants } from './instant';
 import { applyMutationPage, type ApplyMutationPageOptions } from './bulk';
 
 /**
@@ -103,6 +104,10 @@ export async function pull(
     if (!resp.ok) throw new SyncHttpError('pull', resp.status, resp.statusText);
     return resp.json() as Promise<ChangesResponse>;
   }, opts.requestTimeoutMs);
+  if (data.hasMore && !advancesCursor(cursor, data.cursor)) {
+    throw new Error('Replay continuation cursor did not advance');
+  }
+
   const result = await applyMutationPage(db, {
     channel: opts.channel,
     mutations: data.mutations,
@@ -118,6 +123,17 @@ export async function pull(
     hasMore: data.hasMore,
     entities: new Set(data.mutations.map((mutation) => `${mutation.entityType}\u0000${mutation.entityId}`)).size,
   };
+}
+
+function advancesCursor(previous: Cursor | undefined, next: Cursor | undefined): boolean {
+  const mutationId = next?.lastMutationId;
+  const receivedAt = next?.lastReceivedAt;
+  if (typeof mutationId !== 'string' || !mutationId.trim()
+    || typeof receivedAt !== 'string' || !Number.isFinite(Date.parse(receivedAt))) return false;
+  if (!previous?.lastMutationId || !previous.lastReceivedAt) return true;
+
+  const timeOrder = compareInstants(receivedAt, previous.lastReceivedAt);
+  return timeOrder > 0 || (timeOrder === 0 && mutationId > previous.lastMutationId);
 }
 
 function isCheckpointRequiredBody(value: unknown): value is { code: 'CHECKPOINT_REQUIRED'; channel: string } {
