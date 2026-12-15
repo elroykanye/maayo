@@ -54,7 +54,17 @@ Authorization: Bearer <token>
 - `PATCH` — `payload` carries ONLY the changed fields (+ `id`). Under
   `FIELD_LWW` this is what lets two devices' concurrent edits to different
   fields both survive; under plain LWW it behaves like `UPDATE`.
-- `DELETE` — `payload` may be empty; `entityId` names the row.
+- `DELETE` — `entityId` names the row. Its `payload` may be omitted, empty, or contain
+  JSON `null`. If omitted, the server stores `{}`.
+
+Servers check writes before persistence. CREATE, UPDATE, and PATCH payloads must
+decode to JSON objects. Mutation IDs may be up to 26 characters. Channel, entity
+type, entity ID, author ID, and device ID may be up to 255 characters, matching the
+built-in Spring schema. A batch needs a `mutations` array and every entry needs
+a string ID. Otherwise the server returns `400` without saving any rows. Within
+a readable batch, an invalid row gets `invalid_mutation` or `invalid_payload`.
+The other rows are still eligible to save. The client retains invalid rows in
+quarantine so they can be inspected and handled without automatic retries.
 
 ### Causality (`parentIds`)
 
@@ -67,8 +77,8 @@ this entity when it wrote. Conventions used by policy-aware merges:
 - `MANUAL` treats a write whose parents don't include the current winner as
   CONCURRENT with it (a conflict when the values differ).
 
-Legacy clients may keep sending `[]`; policy merges have deterministic
-fallbacks for parent-less mutations.
+Legacy clients can send `[]` or omit `parentIds`. The server treats either as an
+empty parent list, and policy merges use deterministic fallbacks.
 
 ### Server-authored mutations
 
@@ -178,7 +188,10 @@ Authorization: Bearer <token>
 - **Compound continuation**: continue strictly after `(since, lastMutationId)`. A first pull omits
   both fields. Incomplete or invalid cursors return `400`; Express/Nest stores that do not implement
   the compound cursor seam return `501` rather than silently skipping tied rows.
-- **Paginated**: if more rows exist beyond `limit`, set `hasMore: true`. The client will immediately re-pull.
+- **Paginated**: if more rows exist beyond `limit`, set `hasMore: true` and
+  return a complete cursor strictly after the request cursor. The client
+  rejects a continuing page whose cursor is missing, unchanged, or earlier
+  before applying its mutations. A terminal empty page may keep the same cursor.
 - **Authorise**: return `403` if the caller is not allowed to pull from `channel`.
 
 ---
@@ -188,6 +201,14 @@ Authorization: Bearer <token>
 Return an authorized, integrity-checked materialization from one consistent server view. The
 checkpoint and its `throughCursor` must be captured atomically; the client installs it and requests
 changes strictly after that compound cursor.
+
+New clients request `checkpointVersion=2`. Spring returns version 2 when requested
+and keeps version 1 for callers that omit the parameter. Updated clients accept
+both versions, so a server can upgrade independently of its clients. For version 2,
+the SHA-256 checksum covers the complete unsigned envelope as canonical UTF-8 JSON.
+Object keys are sorted by UTF-16 code unit and numbers use ECMAScript serialization,
+the same JSON rules as version 2 snapshot packs. The version is part of the checksum
+and ETag, so an older cached response cannot validate a version 2 request.
 
 The envelope contains `protocolVersion`, `schemaVersion`, `channel`, `projectionKey`,
 `projectionRevision`, `throughCursor`, structured `rows`, per-entity `mergeMetadata`, and SHA-256
@@ -223,6 +244,16 @@ history is evicted. Older authoritative audit data stays server-side.
 
 When `/sync/changes` receives a cursor older than retained replay history, return `409` with
 `{"code":"CHECKPOINT_REQUIRED","channel":"..."}` before reading or returning a partial tail.
+Express and Nest stores that archive mutations can implement `readRetainedChanges(request)`.
+Read the retained floor and the ordered page from one consistent database snapshot, or hold
+the same lock as archival across both reads. A first pull has `after: null` and also needs checkpoint recovery if its full
+history is unavailable. If replay would leave a gap, return `{ kind: 'checkpoint-required',
+retainedLogFloor }`. The adapter returns the floor and `checkpointPath` in a non-cacheable
+`409` response. Otherwise return `{ kind: 'available', rows }` in compound cursor order, up
+to the requested limit including the lookahead row. When this method is present, it handles
+all replay requests. The older `isCursorRetained` hook performs a separate read and cannot
+guarantee a complete page if archival runs concurrently.
+
 A replay-only server may omit `/sync/checkpoint`; fresh clients fall back to full replay on `404`.
 
 ---

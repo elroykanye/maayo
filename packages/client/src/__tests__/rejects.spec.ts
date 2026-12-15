@@ -114,7 +114,7 @@ describe('SyncEngine push rejection handling', () => {
     });
   }
 
-  it('records each rejection instead of re-pushing forever, and fires onReject', async () => {
+  it.each(['SLUG_TAKEN', 'invalid_mutation', 'invalid_payload'])('quarantines %s without retrying the rejected edit', async (code) => {
     const dbName = `test-engine-rejects-${Math.random()}`;
     const engineDb = openDatabase(dbName, { student: 'id, name' });
     const ok = await enqueue(engineDb, {
@@ -127,7 +127,7 @@ describe('SyncEngine push rejection handling', () => {
     });
     mockPushResponse(
       [{ id: ok.id, receivedAt: new Date().toISOString() }],
-      [{ id: bad.id, reason: 'duplicate slug', code: 'SLUG_TAKEN' }],
+      [{ id: bad.id, reason: 'write rejected', code }],
     );
 
     const seen: Array<{ id: string; quarantined: boolean }> = [];

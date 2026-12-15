@@ -1,0 +1,55 @@
+{
+  "protocolVersion": 2,
+  "schemaVersion": "1",
+  "channel": "org:1",
+  "projection": "default",
+  "projectionKey": "role:teacher:v3",
+  "projectionRevision": "grants:v1",
+  "throughCursor": {
+    "lastMutationId": "m-checkpoint",
+    "lastReceivedAt": "2026-09-01T00:00:00Z"
+  },
+  "rows": [
+    {
+      "entityType": "Student",
+      "entityId": "s-1",
+      "payload": {
+        "name": "Élodie",
+        "grades": {
+          "final": 80,
+          "Quiz": 0.000001,
+          "essay": [
+            72,
+            1e-7
+          ]
+        }
+      },
+      "tombstone": false,
+      "deletedAt": null
+    }
+  ],
+  "mergeMetadata": [
+    {
+      "entityType": "Student",
+      "entityId": "s-1",
+      "value": {
+        "policy": "LWW",
+        "clientTs": "2026-09-01T00:00:00Z",
+        "deviceId": "d-1",
+        "mutationId": "m-checkpoint",
+        "details": {
+          "fields": [
+            "Quiz",
+            "essay"
+          ],
+          "active": true
+        }
+      }
+    }
+  ],
+  "integrity": {
+    "algorithm": "sha-256",
+    "checksum": "d171fb8ab281320d08c515904458331bcf329e140154c2f4cdc838161da51147",
+    "scope": "rows-and-merge-metadata"
+  }
+}

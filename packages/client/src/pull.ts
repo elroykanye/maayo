@@ -1,6 +1,7 @@
-import type { ChangesResponse, Mutation } from '@maayo/protocol';
+import type { ChangesResponse, Cursor, Mutation } from '@maayo/protocol';
 import { assertReplicaGeneration, type MaayoDatabase, type ReplicaGeneration } from './database';
 import { fetchWithTimeout } from './transport';
+import { parseInstant } from './instant';
 import { applyMutationPage, type ApplyMutationPageOptions } from './bulk';
 
 /**
@@ -48,6 +49,8 @@ export type ApplyMutationHook = (
 ) => Promise<ApplyOutcome>;
 
 export interface PullOptions {
+  /** @internal */
+  checkpointMetaTable?: string;
   /** @internal */
   expectedGeneration?: ReplicaGeneration;
   /** @internal */
@@ -101,6 +104,10 @@ export async function pull(
     if (!resp.ok) throw new SyncHttpError('pull', resp.status, resp.statusText);
     return resp.json() as Promise<ChangesResponse>;
   }, opts.requestTimeoutMs);
+  if (data.hasMore && !advancesCursor(cursor, data.cursor)) {
+    throw new Error('Replay continuation cursor did not advance');
+  }
+
   const result = await applyMutationPage(db, {
     channel: opts.channel,
     mutations: data.mutations,
@@ -116,6 +123,23 @@ export async function pull(
     hasMore: data.hasMore,
     entities: new Set(data.mutations.map((mutation) => `${mutation.entityType}\u0000${mutation.entityId}`)).size,
   };
+}
+
+function advancesCursor(previous: Cursor | undefined, next: Cursor | undefined): boolean {
+  const mutationId = next?.lastMutationId;
+  const receivedAt = next?.lastReceivedAt;
+  const nextTime = typeof receivedAt === 'string' ? parseInstant(receivedAt) : undefined;
+  if (typeof mutationId !== 'string' || !mutationId.trim() || !nextTime) return false;
+  if (!previous?.lastMutationId || !previous.lastReceivedAt) return true;
+
+  const previousTime = parseInstant(previous.lastReceivedAt);
+  // Older replicas may already hold a permissively parsed timestamp.
+  const previousMilliseconds = previousTime?.milliseconds ?? Date.parse(previous.lastReceivedAt);
+  if (!Number.isFinite(previousMilliseconds)) return true;
+
+  const timeOrder = nextTime.milliseconds - previousMilliseconds
+    || nextTime.subMillisecondNanoseconds - (previousTime?.subMillisecondNanoseconds ?? 0);
+  return timeOrder > 0 || (timeOrder === 0 && mutationId > previous.lastMutationId);
 }
 
 function isCheckpointRequiredBody(value: unknown): value is { code: 'CHECKPOINT_REQUIRED'; channel: string } {

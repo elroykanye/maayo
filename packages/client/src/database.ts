@@ -95,6 +95,23 @@ export interface HistoryRow {
   source: 'local' | 'remote';
 }
 
+/** Local receipt history is authoritative for mutations this device sent. */
+export function excludeLocalHistory<T extends { id: string }>(
+  rows: readonly T[],
+  existing: readonly (HistoryRow | undefined)[],
+): T[] {
+  const localIds = new Set<string>();
+  for (const row of existing) if (row?.source === 'local') localIds.add(row.id);
+  return rows.filter((row) => !localIds.has(row.id));
+}
+
+export function normalizeRemoteHistoryLimit(value: number | undefined): number {
+  if (value === Infinity) return Infinity;
+  if (value === undefined) return 500;
+  if (!Number.isFinite(value) || value <= 0) return 0;
+  return Math.floor(value);
+}
+
 export interface MigrationDef {
   /** 1-indexed version relative to Maayo's internal schema. v1 = first user migration. */
   version: number;
@@ -114,6 +131,17 @@ export type UserTableSchema = Record<string, string>;
 // a redesign of the versioning contract.
 const MAAYO_DB_VERSION = 2;
 
+const INTERNAL_STORES = new Set(['_outbox', '_cursors', '_history']);
+export const DEFAULT_POLICY_META_TABLE = '_syncmeta';
+
+export function isReplicaEntityTable(name: string, metadataTables: readonly (string | undefined)[] = []): boolean {
+  return !INTERNAL_STORES.has(name) && name !== DEFAULT_POLICY_META_TABLE && !metadataTables.includes(name);
+}
+
+export function assertNotInternalStore(name: string): void {
+  if (INTERNAL_STORES.has(name)) throw new Error(`Cannot configure Maayo internal store ${name}`);
+}
+
 export class MaayoDatabase extends Dexie {
   _outbox!: Table<OutboxRow, string>;
   _cursors!: Table<CursorRow, string>;
@@ -122,6 +150,10 @@ export class MaayoDatabase extends Dexie {
 
   constructor(name: string, userTables: UserTableSchema = {}, migrations: MigrationDef[] = []) {
     super(name);
+    for (const name of Object.keys(userTables)) assertNotInternalStore(name);
+    for (const migration of migrations) {
+      for (const name of Object.keys(migration.stores ?? {})) assertNotInternalStore(name);
+    }
 
     this.version(1).stores({
       _outbox: 'id, channel, entityType, entityId, clientTs',

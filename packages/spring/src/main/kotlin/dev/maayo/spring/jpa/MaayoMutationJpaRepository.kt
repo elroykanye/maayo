@@ -36,9 +36,9 @@ interface MaayoMutationJpaRepository : JpaRepository<MaayoMutationRecord, Long> 
         SELECT m FROM MaayoMutationRecord m
         WHERE (m.channel = :channel OR m.channel LIKE :descendantPattern ESCAPE '!')
           AND (
-            :since IS NULL
+            CAST(:since AS Instant) IS NULL
             OR m.receivedAt > :since
-            OR (:lastMutationId IS NOT NULL AND m.receivedAt = :since AND m.maayoId > :lastMutationId)
+            OR (m.receivedAt = :since AND m.maayoId > :lastMutationId)
           )
         ORDER BY m.receivedAt ASC, m.maayoId ASC
         LIMIT :limit

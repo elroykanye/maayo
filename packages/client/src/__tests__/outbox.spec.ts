@@ -13,6 +13,14 @@ beforeEach(() => {
 });
 
 describe('enqueue', () => {
+  it('serializes new payload-free deletes as an empty JSON object', async () => {
+    const row = await enqueue(db, {
+      channel: 'org:1', entityType: 'Student', entityId: 'stu-1', op: 'DELETE',
+      payload: undefined, authorIdentityId: 'user-1',
+    });
+    expect((await db._outbox.get(row.id))?.payload).toBe('{}');
+  });
+
   it('adds a row to _outbox with a ULID id', async () => {
     const row = await enqueue(db, {
       channel: 'org:1/school:2',

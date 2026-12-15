@@ -6,13 +6,26 @@ import dev.maayo.spring.MaayoRepository
 import dev.maayo.spring.DuplicateMutationException
 import dev.maayo.spring.SavedMutation
 import dev.maayo.spring.api.Mutation
+import dev.maayo.spring.replay.OrderedJpaAppend
+import jakarta.persistence.EntityManagerFactory
+import org.springframework.transaction.PlatformTransactionManager
 import java.time.Instant
 import java.sql.SQLException
 
-class JpaMaayoRepository(
+class JpaMaayoRepository private constructor(
     private val jpa: MaayoMutationJpaRepository,
     private val mapper: ObjectMapper,
+    private val orderedAppend: OrderedJpaAppend?,
 ) : MaayoRepository {
+    /** Legacy standalone wiring. Supply the JPA transaction manager for commit-ordered replay. */
+    constructor(jpa: MaayoMutationJpaRepository, mapper: ObjectMapper) : this(jpa, mapper, null)
+
+    constructor(
+        jpa: MaayoMutationJpaRepository,
+        mapper: ObjectMapper,
+        entityManagerFactory: EntityManagerFactory,
+        transactionManager: PlatformTransactionManager,
+    ) : this(jpa, mapper, OrderedJpaAppend(entityManagerFactory, transactionManager))
 
     override fun insertOrRead(mutations: List<Mutation>): List<SavedMutation> {
         val requested = mutations.distinctBy { it.id }
@@ -38,9 +51,23 @@ class JpaMaayoRepository(
     }
 
     private fun insertAll(mutations: List<Mutation>) {
-        val now = Instant.now()
+        try {
+            if (orderedAppend != null) {
+                orderedAppend.insert { receivedAt -> buildRecords(mutations, receivedAt) }
+            } else {
+                jpa.saveAllAndFlush(buildRecords(mutations, Instant.now()))
+            }
+        } catch (error: RuntimeException) {
+            if (error.hasDuplicateSqlState()) {
+                throw DuplicateMutationException(cause = error)
+            }
+            throw error
+        }
+    }
+
+    private fun buildRecords(mutations: List<Mutation>, receivedAt: Instant): List<MaayoMutationRecord> =
         // Acquire uniqueness locks in the same order for overlapping batches.
-        val records = mutations.sortedBy { it.id }.map { m ->
+        mutations.sortedBy { it.id }.map { m ->
             MaayoMutationRecord(
                 maayoId = m.id,
                 channel = m.channel,
@@ -50,20 +77,11 @@ class JpaMaayoRepository(
                 payload = m.payload,
                 authorIdentityId = m.authorIdentityId,
                 deviceId = m.deviceId,
-                clientTs = runCatching { Instant.parse(m.clientTs) }.getOrElse { now },
+                clientTs = runCatching { Instant.parse(m.clientTs) }.getOrElse { receivedAt },
                 parentIds = mapper.writeValueAsString(m.parentIds),
-                receivedAt = now,
+                receivedAt = receivedAt,
             )
         }
-        try {
-            jpa.saveAllAndFlush(records)
-        } catch (error: RuntimeException) {
-            if (error.hasDuplicateSqlState()) {
-                throw DuplicateMutationException(cause = error)
-            }
-            throw error
-        }
-    }
 
     override fun findChanges(channel: String, since: Instant?, limit: Int): List<SavedMutation> =
         findChanges(channel, since, null, limit)
@@ -92,18 +110,6 @@ class JpaMaayoRepository(
         append("/%")
     }
 
-    private fun Throwable.hasDuplicateSqlState(): Boolean {
-        var current: Throwable? = this
-        while (current != null) {
-            if (current is SQLException && current.isDuplicateKey()) return true
-            current = current.cause
-        }
-        return false
-    }
-
-    private fun SQLException.isDuplicateKey(): Boolean =
-        sqlState == "23505" || (sqlState == "23000" && errorCode == 1062)
-
     private val listType = object : TypeReference<List<String>>() {}
 
     private fun MaayoMutationRecord.toSaved() = SavedMutation(
@@ -121,4 +127,15 @@ class JpaMaayoRepository(
         ),
         receivedAt = receivedAt,
     )
+}
+
+internal fun Throwable.hasDuplicateSqlState(): Boolean {
+    var current: Throwable? = this
+    while (current != null) {
+        if (current is SQLException &&
+            (current.sqlState == "23505" || (current.sqlState == "23000" && current.errorCode == 1062))
+        ) return true
+        current = current.cause
+    }
+    return false
 }

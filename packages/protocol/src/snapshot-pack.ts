@@ -1,7 +1,9 @@
+import { canonicalJson } from './canonical-json';
 import type { Cursor } from './changes';
-import type { CheckpointMaterializedRow, CheckpointMergeMetadata } from './checkpoint';
+import { isMaterializedRow, isMergeMetadata, type CheckpointMaterializedRow, type CheckpointMergeMetadata } from './checkpoint';
 
-export const SNAPSHOT_PACK_PROTOCOL_VERSION = 1 as const;
+export const SNAPSHOT_PACK_PROTOCOL_VERSION = 2 as const;
+type SnapshotPackVersion = 1 | typeof SNAPSHOT_PACK_PROTOCOL_VERSION;
 
 export interface SnapshotPackIdentity {
   tenantId: string;
@@ -26,7 +28,7 @@ export interface SnapshotPackChunkReference {
 }
 
 export interface SnapshotPackManifest {
-  protocolVersion: typeof SNAPSHOT_PACK_PROTOCOL_VERSION;
+  protocolVersion: SnapshotPackVersion;
   identity: SnapshotPackIdentity;
   cacheKey: string;
   generation: string;
@@ -82,24 +84,52 @@ export interface SnapshotPackStore {
 }
 
 export class MemorySnapshotPackStore implements SnapshotPackStore {
-  private readonly manifests = new Map<string, SnapshotPackManifest>();
-  private readonly chunks = new Map<string, SnapshotPackChunk>();
+  private readonly manifests = new Map<string, { value: SnapshotPackManifest; expiresAt: number }>();
+  private readonly chunks = new Map<string, { value: SnapshotPackChunk; expiresAt: number }>();
+  private nextExpiry = Infinity;
 
   async getManifest(cacheKey: string): Promise<SnapshotPackManifest | undefined> {
-    return this.manifests.get(cacheKey);
+    this.pruneExpired(Date.now());
+    return this.manifests.get(cacheKey)?.value;
   }
 
   async getChunk(digest: string): Promise<SnapshotPackChunk | undefined> {
-    return this.chunks.get(digest);
+    this.pruneExpired(Date.now());
+    return this.chunks.get(digest)?.value;
   }
 
   async put(pack: BuiltSnapshotPack): Promise<void> {
-    this.manifests.set(pack.manifest.cacheKey, pack.manifest);
-    for (const chunk of pack.chunks) this.chunks.set(chunk.digest, chunk);
+    const now = Date.now();
+    this.pruneExpired(now);
+
+    const expiresAt = Date.parse(pack.manifest.expiresAt);
+    if (!Number.isFinite(expiresAt) || expiresAt <= now) return;
+
+    this.manifests.set(pack.manifest.cacheKey, { value: pack.manifest, expiresAt });
+    this.nextExpiry = Math.min(this.nextExpiry, expiresAt);
+    for (const chunk of pack.chunks) {
+      const cached = this.chunks.get(chunk.digest);
+      // An earlier delivery may still reference this chunk after the new pack expires.
+      this.chunks.set(chunk.digest, { value: chunk, expiresAt: Math.max(cached?.expiresAt ?? expiresAt, expiresAt) });
+    }
+  }
+
+  private pruneExpired(now: number): void {
+    if (now < this.nextExpiry) return;
+
+    this.nextExpiry = Infinity;
+    for (const entries of [this.manifests, this.chunks]) {
+      for (const [key, { expiresAt }] of entries) {
+        if (expiresAt <= now) entries.delete(key);
+        else this.nextExpiry = Math.min(this.nextExpiry, expiresAt);
+      }
+    }
   }
 }
 
 export class SnapshotPackService<TContext> {
+  private readonly pending = new Map<string, Promise<SnapshotPackManifest>>();
+
   constructor(
     private readonly source: SnapshotPackSource<TContext>,
     private readonly store: SnapshotPackStore,
@@ -118,9 +148,23 @@ export class SnapshotPackService<TContext> {
       throughCursor: snapshot.throughCursor,
     };
     const cacheKey = snapshotPackCacheKey(completeIdentity);
+    const pending = this.pending.get(cacheKey);
+    if (pending) return pending;
+    const manifest = this.loadOrBuild(cacheKey, completeIdentity, snapshot)
+      .finally(() => { this.pending.delete(cacheKey); });
+    this.pending.set(cacheKey, manifest);
+    return manifest;
+  }
+
+  private async loadOrBuild(
+    cacheKey: string,
+    identity: SnapshotPackIdentity,
+    snapshot: SnapshotPackPayload,
+  ): Promise<SnapshotPackManifest> {
     const cached = await this.store.getManifest(cacheKey);
-    if (cached && Date.parse(cached.expiresAt) > Date.now()) return cached;
-    const pack = await buildSnapshotPack(completeIdentity, snapshot, this.options);
+    const version = this.options.protocolVersion ?? SNAPSHOT_PACK_PROTOCOL_VERSION;
+    if (cached?.protocolVersion === version && Date.parse(cached.expiresAt) > Date.now()) return cached;
+    const pack = await buildSnapshotPack(identity, snapshot, this.options);
     await this.store.put(pack);
     return pack.manifest;
   }
@@ -131,6 +175,8 @@ export class SnapshotPackService<TContext> {
 }
 
 export interface BuildSnapshotPackOptions {
+  /** Emit version 1 during a rollout to clients that still require it. */
+  protocolVersion?: SnapshotPackVersion;
   maxRowsPerChunk?: number;
   createdAt?: string;
   expiresAt?: string;
@@ -144,8 +190,19 @@ export async function buildSnapshotPack(
   options: BuildSnapshotPackOptions = {},
 ): Promise<BuiltSnapshotPack> {
   assertIdentity(identity);
+  const protocolVersion = options.protocolVersion ?? SNAPSHOT_PACK_PROTOCOL_VERSION;
   const maxRows = normalizeChunkSize(options.maxRowsPerChunk);
   const chunks: SnapshotPackChunk[] = [];
+  const refs: SnapshotPackChunkReference[] = [];
+
+  async function appendChunk(rows: CheckpointMaterializedRow[], mergeMetadata: CheckpointMergeMetadata[]): Promise<void> {
+    const content = { rows, mergeMetadata };
+    const encoded = encodedChunk(content, protocolVersion);
+    const digest = await sha256HexBytes(encoded);
+    chunks.push({ digest, ...content });
+    refs.push({ digest, byteLength: encoded.byteLength, rowCount: rows.length, metadataCount: mergeMetadata.length });
+  }
+
   const metadataByKey = new Map(payload.mergeMetadata.map((item) => [entityKey(item), item]));
   for (let offset = 0; offset < payload.rows.length; offset += maxRows) {
     const rows = payload.rows.slice(offset, offset + maxRows);
@@ -155,33 +212,27 @@ export async function buildSnapshotPack(
       metadataByKey.delete(entityKey(row));
       return [item];
     });
-    chunks.push(await createChunk(rows, mergeMetadata));
+    await appendChunk(rows, mergeMetadata);
   }
   const remainingMetadata = [...metadataByKey.values()];
   for (let offset = 0; offset < remainingMetadata.length; offset += maxRows) {
-    chunks.push(await createChunk([], remainingMetadata.slice(offset, offset + maxRows)));
+    await appendChunk([], remainingMetadata.slice(offset, offset + maxRows));
   }
-  if (chunks.length === 0) chunks.push(await createChunk([], []));
+  if (chunks.length === 0) await appendChunk([], []);
 
   const createdAt = options.createdAt ?? new Date().toISOString();
   const expiresAt = options.expiresAt
     ?? new Date(Date.parse(createdAt) + (options.ttlMs ?? 5 * 60_000)).toISOString();
   if (!(Date.parse(expiresAt) > Date.parse(createdAt))) throw new Error('Snapshot pack expiry must follow creation');
-  const refs = await Promise.all(chunks.map(async (chunk) => ({
-    digest: chunk.digest,
-    byteLength: encodedChunk(chunk).byteLength,
-    rowCount: chunk.rows.length,
-    metadataCount: chunk.mergeMetadata.length,
-  })));
   const core = {
-    protocolVersion: SNAPSHOT_PACK_PROTOCOL_VERSION,
+    protocolVersion,
     identity,
     cacheKey: snapshotPackCacheKey(identity),
     createdAt,
     expiresAt,
     chunks: refs,
   } as const;
-  const manifestDigest = await sha256Hex(canonicalJson(core));
+  const manifestDigest = await sha256Hex(canonicalJson(core, protocolVersion));
   const deliveryToken = options.sign
     ? await options.sign(manifestDigest, identity, expiresAt)
     : undefined;
@@ -201,8 +252,18 @@ export async function verifySnapshotPack(
   chunks: readonly SnapshotPackChunk[],
   now = new Date(),
 ): Promise<void> {
+  await verifySnapshotPackManifest(manifest, now);
+  if (chunks.length !== manifest.chunks.length) throw new Error('Snapshot pack is incomplete');
+  for (let index = 0; index < chunks.length; index += 1) {
+    await verifySnapshotPackChunk(manifest, chunks[index], index);
+  }
+  verifySnapshotPackContents(manifest, chunks, now);
+}
+
+/** Validate a manifest before using any of its chunk references. */
+export async function verifySnapshotPackManifest(manifest: SnapshotPackManifest, now = new Date()): Promise<void> {
   if (!isSnapshotPackManifest(manifest)) throw new Error('Invalid snapshot pack manifest');
-  if (Date.parse(manifest.expiresAt) <= now.getTime()) throw new Error('Snapshot pack delivery expired');
+  assertSnapshotPackNotExpired(manifest, now);
   const core = {
     protocolVersion: manifest.protocolVersion,
     identity: manifest.identity,
@@ -211,28 +272,53 @@ export async function verifySnapshotPack(
     expiresAt: manifest.expiresAt,
     chunks: manifest.chunks,
   };
-  const manifestDigest = await sha256Hex(canonicalJson(core));
+  const manifestDigest = await sha256Hex(canonicalJson(core, manifest.protocolVersion));
   if (!constantTimeEqual(manifestDigest, manifest.integrity.manifestDigest)
     || manifest.generation !== manifestDigest) throw new Error('Snapshot pack manifest digest mismatch');
+}
+
+/** Verify one chunk against a previously verified manifest before caching it. */
+export async function verifySnapshotPackChunk(
+  manifest: SnapshotPackManifest,
+  chunk: SnapshotPackChunk,
+  index: number,
+): Promise<void> {
+  const reference = manifest.chunks[index];
+  if (!reference || !isRecord(chunk)
+    || !Array.isArray(chunk.rows) || !chunk.rows.every(isMaterializedRow)
+    || !Array.isArray(chunk.mergeMetadata) || !chunk.mergeMetadata.every(isMergeMetadata)) {
+    throw new Error(`Invalid snapshot chunk at index ${index}`);
+  }
+  const encoded = encodedChunk(chunk, manifest.protocolVersion);
+  const digest = await sha256HexBytes(encoded);
+  if (chunk.digest !== reference.digest || !constantTimeEqual(digest, reference.digest)) {
+    throw new Error(`Snapshot chunk digest mismatch at index ${index}`);
+  }
+  if (encoded.byteLength !== reference.byteLength
+    || chunk.rows.length !== reference.rowCount
+    || chunk.mergeMetadata.length !== reference.metadataCount) {
+    throw new Error(`Snapshot chunk metadata mismatch at index ${index}`);
+  }
+}
+
+/** Check expiration, completeness and cross-chunk uniqueness after individual chunk verification. */
+export function verifySnapshotPackContents(
+  manifest: SnapshotPackManifest,
+  chunks: readonly SnapshotPackChunk[],
+  now = new Date(),
+): void {
+  assertSnapshotPackNotExpired(manifest, now);
   if (chunks.length !== manifest.chunks.length) throw new Error('Snapshot pack is incomplete');
   const rowKeys = new Set<string>();
   const metadataKeys = new Set<string>();
-  for (let index = 0; index < chunks.length; index += 1) {
-    const chunk = chunks[index];
-    const reference = manifest.chunks[index];
-    const encoded = encodedChunk(chunk);
-    const digest = await sha256HexBytes(encoded);
-    if (chunk.digest !== reference.digest || !constantTimeEqual(digest, reference.digest)) {
-      throw new Error(`Snapshot chunk digest mismatch at index ${index}`);
-    }
-    if (encoded.byteLength !== reference.byteLength
-      || chunk.rows.length !== reference.rowCount
-      || chunk.mergeMetadata.length !== reference.metadataCount) {
-      throw new Error(`Snapshot chunk metadata mismatch at index ${index}`);
-    }
+  for (const chunk of chunks) {
     assertUniqueChunkEntities(chunk.rows, rowKeys, 'row');
     assertUniqueChunkEntities(chunk.mergeMetadata, metadataKeys, 'merge metadata');
   }
+}
+
+function assertSnapshotPackNotExpired(manifest: SnapshotPackManifest, now: Date): void {
+  if (Date.parse(manifest.expiresAt) <= now.getTime()) throw new Error('Snapshot pack delivery expired');
 }
 
 function assertUniqueChunkEntities(
@@ -264,7 +350,7 @@ export function snapshotPackCacheKey(identity: SnapshotPackIdentity): string {
 }
 
 export function isSnapshotPackManifest(value: unknown): value is SnapshotPackManifest {
-  if (!isRecord(value) || value.protocolVersion !== SNAPSHOT_PACK_PROTOCOL_VERSION) return false;
+  if (!isRecord(value) || (value.protocolVersion !== 1 && value.protocolVersion !== SNAPSHOT_PACK_PROTOCOL_VERSION)) return false;
   if (!isIdentity(value.identity) || value.cacheKey !== snapshotPackCacheKey(value.identity)) return false;
   if (!isNonEmpty(value.generation) || !isIso(value.createdAt) || !isIso(value.expiresAt)) return false;
   if (!Array.isArray(value.chunks) || !value.chunks.every(isChunkReference)) return false;
@@ -274,16 +360,8 @@ export function isSnapshotPackManifest(value: unknown): value is SnapshotPackMan
     && /^[a-f0-9]{64}$/.test(value.generation);
 }
 
-async function createChunk(
-  rows: CheckpointMaterializedRow[],
-  mergeMetadata: CheckpointMergeMetadata[],
-): Promise<SnapshotPackChunk> {
-  const digest = await sha256Hex(canonicalJson({ rows, mergeMetadata }));
-  return { digest, rows, mergeMetadata };
-}
-
-function encodedChunk(chunk: SnapshotPackChunk): Uint8Array {
-  return new TextEncoder().encode(canonicalJson({ rows: chunk.rows, mergeMetadata: chunk.mergeMetadata }));
+function encodedChunk(chunk: SnapshotPackPayload, version: SnapshotPackVersion): Uint8Array {
+  return new TextEncoder().encode(canonicalJson({ rows: chunk.rows, mergeMetadata: chunk.mergeMetadata }, version));
 }
 
 async function sha256Hex(value: string): Promise<string> {
@@ -293,15 +371,6 @@ async function sha256Hex(value: string): Promise<string> {
 async function sha256HexBytes(value: Uint8Array): Promise<string> {
   const digest = await crypto.subtle.digest('SHA-256', value);
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
-}
-
-function canonicalJson(value: unknown): string {
-  if (value === null || typeof value !== 'object') return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
-  const entries = Object.entries(value as Record<string, unknown>)
-    .filter(([, item]) => item !== undefined)
-    .sort(([a], [b]) => a.localeCompare(b));
-  return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`).join(',')}}`;
 }
 
 function assertIdentity(identity: SnapshotPackIdentity): void {
