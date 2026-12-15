@@ -1,6 +1,6 @@
 import 'reflect-metadata';
 import { NestFactory } from '@nestjs/core';
-import { brotliDecompressSync, gunzipSync } from 'node:zlib';
+import { brotliCompressSync, brotliDecompressSync, constants, gunzipSync } from 'node:zlib';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { INestApplication } from '@nestjs/common';
 import {
@@ -55,7 +55,13 @@ describe('MaayoModule checkpoint capability', () => {
     expect(raw.status).toBe(200);
     expect(raw.headers['content-encoding']).toBe(encoding);
     expect(raw.headers.etag).toMatch(/^W\/"checkpoint-[A-Za-z0-9_-]{43}"$/);
-    expect(JSON.parse(decompress(raw.body).toString('utf8'))).toEqual(checkpoint());
+    const decoded = decompress(raw.body);
+    if (encoding === 'br') {
+      expect(raw.body).toEqual(brotliCompressSync(decoded, {
+        params: { [constants.BROTLI_PARAM_QUALITY]: 5 },
+      }));
+    }
+    expect(JSON.parse(decoded.toString('utf8'))).toEqual(checkpoint());
     expect(checkpointProvider.getCheckpoint).toHaveBeenCalledWith(expect.objectContaining({
       channel: 'org:abc', projectionKey: 'member:42',
     }));
@@ -139,7 +145,13 @@ describe('MaayoModule checkpoint capability', () => {
     expect(raw.status).toBe(200);
     expect(raw.headers['content-encoding']).toBe(encoding);
     expect(raw.headers.vary).toContain('Accept-Encoding');
-    expect(JSON.parse(decompress(raw.body).toString('utf8'))).toEqual(built.chunks[0]);
+    const decoded = decompress(raw.body);
+    if (encoding === 'br') {
+      expect(raw.body).toEqual(brotliCompressSync(decoded, {
+        params: { [constants.BROTLI_PARAM_QUALITY]: 5 },
+      }));
+    }
+    expect(JSON.parse(decoded.toString('utf8'))).toEqual(built.chunks[0]);
   });
 });
 
