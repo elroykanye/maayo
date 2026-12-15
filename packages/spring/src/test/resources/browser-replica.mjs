@@ -58,14 +58,15 @@ async function installAndReplay() {
     await engine.sync();
     check(engine.status === 'idle', `Warm sync ended with status ${engine.status}`);
     const finalCursor = await db._cursors.get(channel);
-    check(pages === 3 && finalCursor.lastMutationId === edit.id, 'Did not replay three pages through the accepted edit');
+    check(pages === 4 && finalCursor.lastMutationId === edit.id, 'Did not replay four pages through the accepted edit');
     check(staleOutcome === 'skipped', 'An older tail update overwrote the checkpoint winner');
+    check((await students.get('student-2'))?.name === 'Ada revised', 'Spring replay skipped a newer fractional timestamp');
     const history = await db._history.get(edit.id);
     check(await db._outbox.count() === 0 && history?.receivedAt === finalCursor.lastReceivedAt,
       'Queued edit was not acknowledged at the committed cursor');
     check(await students.count() === 4 && (await students.get('student-tail'))?.name === 'Remote tail'
       && (await students.get('student-offline'))?.name === 'Queued offline'
-      && (await students.get('student-1'))?.name === 'Zoë' && (await students.get('student-2'))?.name === 'Ada',
+      && (await students.get('student-1'))?.name === 'Zoë',
       'Replay did not preserve the snapshot and materialize the remote tail');
     return { ok: true, snapshotCursor, finalCursor, editId: edit.id, pages, elapsedMs: performance.now() - started };
   } finally {
@@ -147,7 +148,7 @@ async function recoverAfterArchive() {
     check(requests.map(request => `${request.pathname}:${request.status}`).join(',') === [
       '/sync/mutations:200', '/sync/changes:409', '/sync/checkpoint:503',
       '/sync/changes:409', '/sync/checkpoint:200',
-      '/sync/changes:200', '/sync/changes:200', '/sync/changes:200', '/sync/changes:200',
+      '/sync/changes:200', '/sync/changes:200', '/sync/changes:200', '/sync/changes:200', '/sync/changes:200',
     ].join(','), `Unexpected recovery sequence: ${JSON.stringify(requests)}`);
     check(requests[1].conditional && requests[1].lastMutationId === oldCursor.lastMutationId
       && requests[1].lastReceivedAt === oldCursor.lastReceivedAt, 'First pull did not attempt the old cursor');
@@ -166,7 +167,7 @@ async function recoverAfterArchive() {
       && (await students.get('student-returning'))?.name === 'Edited during offline period'
       && (await students.get('student-offline'))?.name === 'Queued offline'
       && (await students.get('student-tail'))?.name === 'Remote tail'
-      && (await students.get('student-1'))?.name === 'Zoë' && (await students.get('student-2'))?.name === 'Ada',
+      && (await students.get('student-1'))?.name === 'Zoë' && (await students.get('student-2'))?.name === 'Ada revised',
       'Recovered replica differs from the checkpoint plus retained tail');
     const count = requests.length;
     await engine.sync();

@@ -6,6 +6,7 @@ import {
   type LwwWinnerRow, type MaayoDatabase, type ReplicaGeneration,
 } from './database';
 import type { ApplyMutationHook, ApplyOutcome, ApplyResult } from './pull';
+import { compareInstants } from './instant';
 import {
   applyPolicyMutation,
   parseEntityPayload,
@@ -286,9 +287,10 @@ function losesToExisting(
   historicalWinner: Pick<Mutation, 'clientTs' | 'deviceId' | 'id'> | undefined,
 ): boolean {
   const existingTs = String(row['updatedAt'] ?? row['deletedAt'] ?? winner?.clientTs ?? '');
-  if (incomingTs < existingTs) return true;
+  const timeOrder = compareInstants(incomingTs, existingTs);
+  if (timeOrder < 0) return true;
   const tieBreaker = winner ?? historicalWinner;
-  return incomingTs === existingTs && Boolean(tieBreaker && compareMutation(mutation, tieBreaker) <= 0);
+  return timeOrder === 0 && Boolean(tieBreaker && compareMutation(mutation, tieBreaker) <= 0);
 }
 
 async function applyCustomPage(
@@ -450,7 +452,8 @@ function compareMutation(
   a: Pick<Mutation, 'clientTs' | 'deviceId' | 'id'>,
   b: Pick<Mutation, 'clientTs' | 'deviceId' | 'id'>,
 ): number {
-  if (a.clientTs !== b.clientTs) return a.clientTs < b.clientTs ? -1 : 1;
+  const timeOrder = compareInstants(a.clientTs, b.clientTs);
+  if (timeOrder !== 0) return timeOrder;
   if (a.deviceId !== b.deviceId) return a.deviceId < b.deviceId ? -1 : 1;
   if (a.id !== b.id) return a.id < b.id ? -1 : 1;
   return 0;

@@ -46,7 +46,10 @@ private val snapshotMutations = listOf(
 )
 private val staleUpdate = fixtureMutation("tail-003", "student-1", """{"name":"Stale update"}""")
     .copy(op = "UPDATE", clientTs = "2026-08-01T00:00:00Z")
-private val tailMutation = fixtureMutation("tail-004", "student-tail", """{"name":"Remote tail"}""")
+private val fractionalUpdate = fixtureMutation("tail-004", "student-2", """{"name":"Ada revised"}""")
+    .copy(op = "UPDATE", clientTs = "2026-09-01T00:00:00.001Z")
+private val tailMutation = fixtureMutation("tail-005", "student-tail", """{"name":"Remote tail"}""")
+private val retainedTail = listOf(staleUpdate, fractionalUpdate, tailMutation)
 
 private fun fixtureMutation(id: String, entityId: String, payload: String) = Mutation(
     id = id, channel = CHANNEL, entityType = "Student", entityId = entityId, op = "CREATE",
@@ -72,7 +75,7 @@ class BrowserReplicaIntegrationTest {
 
     @Test
     fun `Chromium installs a Spring v2 snapshot and recovers after its old log is archived`(@TempDir temp: Path) {
-        val seeded = repository.insertOrRead(snapshotMutations + listOf(staleUpdate, tailMutation))
+        val seeded = repository.insertOrRead(snapshotMutations + retainedTail)
         val expectedCursor = fixture.snapshot().throughCursor
         assertEquals(1, seeded.map { it.receivedAt }.distinct().size, "Fixture must span a tied receipt timestamp")
         val log = temp.resolve("chromium.log")
@@ -98,12 +101,12 @@ class BrowserReplicaIntegrationTest {
             assertEquals(expectedCursor.lastMutationId, report.path("snapshotCursor").path("lastMutationId").asText())
             assertEquals(expectedCursor.lastReceivedAt, report.path("snapshotCursor").path("lastReceivedAt").asText())
             val recovery = report.path("recovery")
-            val retained = repository.findChanges(CHANNEL, null, null, 5)
+            val retained = repository.findChanges(CHANNEL, null, null, 6)
             assertEquals(
-                listOf(staleUpdate.id, tailMutation.id, report.path("editId").asText(), recovery.path("editId").asText()),
+                retainedTail.map { it.id } + listOf(report.path("editId").asText(), recovery.path("editId").asText()),
                 retained.map { it.mutation.id },
             )
-            val saved = retained[2]
+            val saved = retained[retainedTail.size]
             assertEquals(report.path("editId").asText(), saved.mutation.id)
             assertEquals("student-offline", saved.mutation.entityId)
             assertEquals(saved.receivedAt.toString(), report.path("finalCursor").path("lastReceivedAt").asText())

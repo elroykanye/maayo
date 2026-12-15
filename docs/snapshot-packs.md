@@ -148,9 +148,10 @@ pnpm build:client
 
 The test starts Spring Boot and H2 on loopback. The built browser client installs
 a signed two-chunk v2 pack into IndexedDB, then pushes a queued edit and replays
-three pages. The first new mutation shares the snapshot's receipt timestamp
+four pages. The first new mutation shares the snapshot's receipt timestamp
 and is ordered by its mutation ID. The snapshot's merge metadata keeps that
-older edit from overwriting the installed row.
+older edit from overwriting the installed row. The next update advances the
+client timestamp by one millisecond and replaces the corresponding snapshot row.
 
 The same test then archives the snapshot's covered mutations in H2 and starts
 a fresh browser replica with a cursor before the retained floor. Spring returns

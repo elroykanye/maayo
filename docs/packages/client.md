@@ -150,8 +150,10 @@ an identity from audit history when there is no recorded winner.
 Replay uses recorded materialization and remote history to decide whether a
 missing row should be restored. An acknowledged local write can add the row
 while retaining its original push receipt.
-Equal timestamps compare the mutation identity `(deviceId, id)` against
-the stored winner so replay order does not determine the result. With
+Replay and audit history compare the instants represented by timestamps,
+including UTC offsets and up to nine fractional digits. Equal effective
+timestamps use the mutation's client instant, device ID, and mutation ID as
+tie-breakers. With
 `softDelete: true`, DELETEs write a gated
 `{ id, deletedAt }` tombstone a newer upsert can resurrect, instead of an
 unconditional hard delete.
