@@ -12,6 +12,7 @@ import dev.maayo.spring.CheckpointRequest
 import dev.maayo.spring.CheckpointRow
 import com.aayushatharva.brotli4j.Brotli4jLoader
 import com.aayushatharva.brotli4j.encoder.Encoder
+import org.erdtman.jcs.JsonCanonicalizer
 import org.springframework.http.CacheControl
 import org.springframework.http.HttpHeaders
 import org.springframework.http.HttpStatus
@@ -43,6 +44,17 @@ class CheckpointController(
         .enable(MapperFeature.SORT_PROPERTIES_ALPHABETICALLY)
         .enable(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS)
 
+    fun checkpoint(
+        channel: String,
+        projection: String,
+        throughReceivedAt: String?,
+        throughMutationId: String?,
+        ifNoneMatch: String?,
+        acceptEncoding: String?,
+        principal: Principal?,
+    ): ResponseEntity<ByteArray> =
+        checkpoint(channel, projection, throughReceivedAt, throughMutationId, ifNoneMatch, acceptEncoding, principal, 1)
+
     @GetMapping("/checkpoint", produces = [MediaType.APPLICATION_JSON_VALUE])
     fun checkpoint(
         @RequestParam channel: String,
@@ -52,12 +64,16 @@ class CheckpointController(
         @RequestHeader(name = HttpHeaders.IF_NONE_MATCH, required = false) ifNoneMatch: String?,
         @RequestHeader(name = HttpHeaders.ACCEPT_ENCODING, required = false) acceptEncoding: String?,
         principal: Principal?,
+        @RequestParam(name = "checkpointVersion", defaultValue = "1") checkpointVersion: Int = 1,
     ): ResponseEntity<ByteArray> {
         if (!authorizer.canPull(principal, channel)) {
             throw ResponseStatusException(HttpStatus.FORBIDDEN, "unauthorized for channel $channel")
         }
         if (projection.isBlank()) {
             throw ResponseStatusException(HttpStatus.BAD_REQUEST, "projection must not be blank")
+        }
+        if (checkpointVersion !in 1..2) {
+            throw ResponseStatusException(HttpStatus.BAD_REQUEST, "unsupported checkpoint version")
         }
         val requestedCursor = parseCursorPair(throughReceivedAt, throughMutationId)
         val resolved = projectionResolver.resolve(principal, channel, projection)
@@ -89,7 +105,7 @@ class CheckpointController(
             }
 
         val content = CheckpointContent(
-            protocolVersion = 1,
+            protocolVersion = checkpointVersion,
             schemaVersion = snapshot.schemaVersion,
             channel = channel,
             projection = projection,
@@ -99,7 +115,12 @@ class CheckpointController(
             rows = rows,
             mergeMetadata = mergeMetadata,
         )
-        val canonicalBytes = canonicalMapper.writeValueAsBytes(content)
+        val encodedContent = canonicalMapper.writeValueAsBytes(content)
+        val canonicalBytes = if (checkpointVersion == 2) {
+            JsonCanonicalizer(encodedContent).getEncodedUTF8()
+        } else {
+            encodedContent
+        }
         val digest = MessageDigest.getInstance("SHA-256").digest(canonicalBytes)
         val checksum = digest.joinToString("") { "%02x".format(it) }
         val etag = "W/\"sha256-$checksum\""
@@ -287,5 +308,5 @@ data class CheckpointMaterializedRow(
 data class CheckpointMergeMetadata(
     val entityType: String,
     val entityId: String,
-    val value: Map<String, String>,
+    val value: Map<String, Any?>,
 )

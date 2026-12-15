@@ -17,6 +17,8 @@ export type { SyncPolicy, EntitySchema, SchemaResponse } from './schema';
 export { SYSTEM_AUTHOR } from './schema';
 export {
   CHECKPOINT_PROTOCOL_VERSION,
+  CANONICAL_CHECKPOINT_PROTOCOL_VERSION,
+  isCheckpointProtocolVersion,
   CHECKPOINT_REQUIRED,
   isCheckpointEnvelope,
   isCheckpointRequiredResponse,
@@ -53,6 +55,7 @@ export type {
   CheckpointIntegrity,
   CheckpointEnvelope,
   CheckpointProviderContext,
+  CheckpointProtocolVersion,
   CheckpointProvider,
   CheckpointRequiredResponse,
 } from './checkpoint';
@@ -61,3 +64,5 @@ export {
   DuplicateMutationError,
   isDuplicateMutationError,
 } from './errors';
+
+export { canonicalJson } from './canonical-json';

@@ -1,7 +1,9 @@
+import { canonicalJson, isCheckpointProtocolVersion, CHECKPOINT_PROTOCOL_VERSION } from '@maayo/protocol';
 import type {
   CheckpointEnvelope as ProtocolCheckpointEnvelope,
   CheckpointMaterializedRow,
   CheckpointMergeMetadata,
+  CheckpointProtocolVersion,
   Cursor,
   Mutation,
 } from '@maayo/protocol';
@@ -11,7 +13,7 @@ import {
   type LwwWinnerRow, type MaayoDatabase, type ReplicaGeneration,
 } from './database';
 
-export const CHECKPOINT_PROTOCOL_VERSION = 1 as const;
+export { CHECKPOINT_PROTOCOL_VERSION };
 
 export type CheckpointRow = CheckpointMaterializedRow;
 export type CheckpointEnvelope = ProtocolCheckpointEnvelope & {
@@ -25,7 +27,7 @@ export interface CheckpointInstallOptions {
   expectedChannel: string;
   expectedProjectionKey: string;
   expectedProjectionRevision?: string;
-  supportedProtocolVersion?: typeof CHECKPOINT_PROTOCOL_VERSION;
+  supportedProtocolVersion?: CheckpointProtocolVersion;
   supportedSchemaVersion: string;
   /** Entity tables whose prior checkpoint materialization is replaced. */
   replaceEntityTypes: readonly string[];
@@ -36,7 +38,7 @@ export interface CheckpointInstallOptions {
 }
 
 export interface VerifiedCheckpointHeader {
-  protocolVersion: typeof CHECKPOINT_PROTOCOL_VERSION;
+  protocolVersion: CheckpointProtocolVersion;
   schemaVersion: string;
   channel: string;
   projectionKey: string;
@@ -60,7 +62,7 @@ export async function computeCheckpointChecksum(value: Omit<CheckpointEnvelope, 
   const unsigned = 'integrity' in value
     ? Object.fromEntries(Object.entries(value).filter(([key]) => key !== 'integrity'))
     : value;
-  const bytes = new TextEncoder().encode(canonicalJson(unsigned));
+  const bytes = new TextEncoder().encode(canonicalJson(unsigned, value.protocolVersion));
   const digest = await crypto.subtle.digest('SHA-256', bytes);
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
 }
@@ -363,7 +365,8 @@ function validateCheckpointHeader(
     && header.projectionRevision !== options.expectedProjectionRevision) {
     throw new Error('Checkpoint projection revision mismatch');
   }
-  if (header.protocolVersion !== (options.supportedProtocolVersion ?? CHECKPOINT_PROTOCOL_VERSION)) {
+  if (!isCheckpointProtocolVersion(header.protocolVersion)
+    || (options.supportedProtocolVersion !== undefined && header.protocolVersion !== options.supportedProtocolVersion)) {
     throw new Error('Unsupported checkpoint protocol version');
   }
   if (header.schemaVersion !== options.supportedSchemaVersion) throw new Error('Unsupported checkpoint schema version');
@@ -430,7 +433,7 @@ async function assertTrackedChannelIsolation(
       const owner = otherOwners.get(key);
       if (owner) {
         const existing = await tables.get(incoming.entityType)?.get(incoming.entityId);
-        if (canonicalJson(existing) !== canonicalJson(normalizeRow(incoming))) {
+        if (canonicalJson(existing, 2) !== canonicalJson(normalizeRow(incoming), 2)) {
           throw new Error(`Checkpoint row ${incoming.entityType}/${incoming.entityId} conflicts with channel ${owner}`);
         }
       }
@@ -509,15 +512,6 @@ async function replaceRemoteHistory(
   if (rows.length > 0) await db._history.bulkPut(rows);
 }
 
-function canonicalJson(value: unknown): string {
-  if (value === null || typeof value !== 'object') return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
-  const entries = Object.entries(value as Record<string, unknown>)
-    .filter(([, item]) => item !== undefined)
-    .sort(([a], [b]) => a.localeCompare(b));
-  return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`).join(',')}}`;
-}
-
 function constantTimeEqual(first: string, second: string): boolean {
   if (first.length !== second.length) return false;
   let mismatch = 0;
@@ -529,7 +523,7 @@ function constantTimeEqual(first: string, second: string): boolean {
 
 function isValidCheckpointEnvelope(value: unknown): value is CheckpointEnvelope {
   if (!isRecord(value)) return false;
-  if (value.protocolVersion !== CHECKPOINT_PROTOCOL_VERSION) return false;
+  if (!isCheckpointProtocolVersion(value.protocolVersion)) return false;
   if (!isNonEmptyString(value.schemaVersion)
     || !isNonEmptyString(value.channel)
     || !isNonEmptyString(value.projectionKey)
