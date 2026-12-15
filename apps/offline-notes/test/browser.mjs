@@ -17,10 +17,11 @@ let browserErrors = '';
 try {
   await once(server, 'listening');
   const origin = `http://127.0.0.1:${server.address().port}`;
-  const args = ['--headless', '--no-first-run', '--disable-background-networking', '--disable-extensions',
-    '--disable-breakpad', '--remote-debugging-pipe', `--user-data-dir=${profile}`, '--window-size=1365,900'];
+  const args = ['--headless', '--no-first-run', '--no-default-browser-check', '--disable-background-networking',
+    '--disable-extensions', '--disable-breakpad', '--disable-dev-shm-usage', '--disable-gpu',
+    '--remote-debugging-pipe', `--user-data-dir=${profile}`, '--window-size=1365,900'];
   if (process.env.MAAYO_CHROME_NO_SANDBOX === '1') args.push('--no-sandbox');
-  browser = spawn(process.env.MAAYO_CHROME_PATH ?? 'google-chrome', args, {
+  browser = spawn(process.env.MAAYO_CHROME_PATH ?? 'google-chrome', [...args, 'about:blank'], {
     env: { ...process.env, TMPDIR: profile, TMP: profile, TEMP: profile },
     stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'],
   });
@@ -31,13 +32,13 @@ try {
   browser.stderr.setEncoding('utf8').on('data', text => { browserErrors = (browserErrors + text).slice(-2500); });
   const send = connectChromium(browser);
 
-  async function command(method, params, sessionId) {
+  async function command(method, params, sessionId, timeoutMs = 10_000) {
     let timer;
     try {
       return await Promise.race([
         send(method, params, sessionId),
         new Promise((_resolve, reject) => {
-          timer = setTimeout(() => reject(new Error(`Chromium timed out on ${method}. ${browserErrors}`)), 10_000);
+          timer = setTimeout(() => reject(new Error(`Chromium timed out on ${method}. ${browserErrors}`)), timeoutMs);
         }),
       ]);
     } finally {
@@ -45,8 +46,8 @@ try {
     }
   }
 
-  async function createPage() {
-    const { targetId } = await command('Target.createTarget', { url: 'about:blank' });
+  async function createPage(initialTargetId) {
+    const targetId = initialTargetId ?? (await command('Target.createTarget', { url: 'about:blank' })).targetId;
     const { sessionId } = await command('Target.attachToTarget', { targetId, flatten: true });
     const call = (method, params) => command(method, params, sessionId);
     const evaluate = async expression => {
@@ -75,7 +76,10 @@ try {
     return { call, evaluate, waitFor };
   }
 
-  const page = await createPage();
+  const { product } = await command('Browser.getVersion', {}, undefined, 45_000);
+  const { targetInfos } = await command('Target.getTargets');
+  const initial = targetInfos.find(target => target.type === 'page' && target.url === 'about:blank');
+  const page = await createPage(initial?.targetId);
   await page.waitFor("document.querySelector('#notes').innerText.includes('Welcome to Field Notes')", 'Personal checkpoint did not load');
   await page.evaluate("document.querySelector('[data-board=shared]').click()");
   await page.waitFor("document.querySelector('#notes').innerText.includes('Field team handover')", 'Shared checkpoint did not load');
@@ -144,7 +148,7 @@ try {
   }
   await second.call('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
   assert.equal(await second.evaluate('document.documentElement.scrollWidth <= innerWidth'), true, 'Mobile layout overflows');
-  console.log('Chromium confirmed offline create and edit, reconnect, shared eviction in two tabs, and re-grant.');
+  console.log(`${product} confirmed offline create and edit, reconnect, shared eviction in two tabs, and re-grant.`);
 } finally {
   if (browser && browser.exitCode === null && browser.signalCode === null) {
     browser.kill();
