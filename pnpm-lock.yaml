@@ -45,6 +45,24 @@ importers:
         specifier: ^4.0.9
         version: 4.1.7(@types/node@25.9.1)(@vitest/coverage-v8@4.1.7)(jsdom@29.1.1)(vite@8.0.14(@types/node@25.9.1)(esbuild@0.27.7)(yaml@2.9.0))
 
+  apps/offline-notes:
+    dependencies:
+      '@maayo/client':
+        specifier: workspace:*
+        version: link:../../packages/client
+      '@maayo/express':
+        specifier: workspace:*
+        version: link:../../packages/express
+      '@maayo/protocol':
+        specifier: workspace:*
+        version: link:../../packages/protocol
+      dexie:
+        specifier: 4.4.3
+        version: 4.4.3
+      express:
+        specifier: 4.22.2
+        version: 4.22.2
+
   packages/angular:
     dependencies:
       '@maayo/client':

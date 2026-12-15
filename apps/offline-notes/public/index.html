@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Field Notes · Maayo</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="importmap">
+    {"imports":{"@maayo/client":"/vendor/maayo-client.js","@maayo/protocol":"/vendor/maayo-protocol.js","dexie":"/vendor/dexie.js"}}
+  </script>
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="top">
+    <a class="brand" href="/" aria-label="Field Notes home"><span class="mark" aria-hidden="true">F</span> Field Notes</a>
+    <button class="button sync" type="button" id="sync" disabled>Sync now</button>
+  </header>
+
+  <div class="workspace">
+    <aside class="rail">
+      <nav aria-label="Note boards">
+        <h2>Boards</h2>
+        <button class="board" type="button" data-board="personal" aria-pressed="true">Personal</button>
+        <button class="board" type="button" data-board="shared" aria-pressed="false">Shared</button>
+      </nav>
+      <section class="access" aria-labelledby="access-title">
+        <h2 id="access-title">Shared access</h2>
+        <p id="access-detail">Checking server access…</p>
+        <button class="button subtle" type="button" id="access" disabled>Revoke access</button>
+      </section>
+    </aside>
+
+    <main>
+      <div class="main-head">
+        <h1 id="board-heading">Personal notes</h1>
+        <p id="board-detail">Notes saved here are kept on this device while you’re offline.</p>
+      </div>
+      <form class="composer" id="compose">
+        <h2 id="compose-heading">New note</h2>
+        <label for="title">Title</label>
+        <input id="title" name="title" required maxlength="120" autocomplete="off">
+        <label for="body">Note</label>
+        <textarea id="body" name="body" rows="3" maxlength="2000"></textarea>
+        <div class="form-actions">
+          <button class="button primary" id="save" type="submit" disabled>Save note</button>
+          <button class="button subtle" id="cancel" type="button" hidden>Cancel edit</button>
+        </div>
+      </form>
+      <section class="notes" aria-labelledby="notes-heading">
+        <h2 id="notes-heading">Your notes</h2>
+        <p id="empty" role="status">Opening the local database…</p>
+        <div id="notes"></div>
+      </section>
+    </main>
+
+    <aside class="activity" aria-labelledby="activity-heading">
+      <h2 id="activity-heading">Sync status</h2>
+      <dl>
+        <div><dt>Connection</dt><dd id="connection">Checking…</dd></div>
+        <div><dt>Queued writes</dt><dd id="queued">0</dd></div>
+      </dl>
+      <p id="status" aria-live="polite">Opening notes…</p>
+      <h2>Try offline</h2>
+      <ol>
+        <li>Set your browser’s network to Offline and save a personal note.</li>
+        <li>Reconnect to upload the edit and refresh the board.</li>
+        <li>Revoke shared access and watch that board clear on this device.</li>
+      </ol>
+    </aside>
+  </div>
+</body>
+</html>
