@@ -4,6 +4,7 @@ import { assertReplicaGeneration, ReplicaChangedError, type CursorRow, type Hist
 import type { ApplyMutationHook, ApplyOutcome, ApplyResult } from './pull';
 import {
   applyPolicyMutation,
+  parseEntityPayload,
   POLICY_APPLY_OPTIONS,
   type PolicyApplyHook,
   type PolicyMeta,
@@ -212,12 +213,8 @@ function foldPolicy(
   policy: Parameters<typeof applyPolicyMutation>[4],
   systemAuthor: string,
 ): ApplyOutcome {
-  let payload: Record<string, unknown>;
-  try {
-    payload = mutation.payload ? JSON.parse(mutation.payload) as Record<string, unknown> : {};
-  } catch {
-    return 'skipped';
-  }
+  const payload = mutation.op === 'DELETE' ? {} : parseEntityPayload(mutation.payload || '{}');
+  if (!payload) return 'skipped';
   if (mutation.op === 'PATCH' && mutation.authorIdentityId === systemAuthor) {
     state.row = { ...(state.row ?? {}), ...payload, id: mutation.entityId };
     state.changed = true;
@@ -251,8 +248,8 @@ function foldLww(state: EntityState, mutation: Mutation, softDelete: boolean): A
     return 'applied';
   }
 
-  let payload: Record<string, unknown> = {};
-  if (mutation.op !== 'DELETE') payload = JSON.parse(mutation.payload) as Record<string, unknown>;
+  const payload = mutation.op === 'DELETE' ? {} : parseEntityPayload(mutation.payload);
+  if (!payload) return 'skipped';
   if (state.row) {
     const incomingTs = mutation.op === 'DELETE'
       ? mutation.clientTs
@@ -351,7 +348,8 @@ async function applyDefaultOne(
     await table.delete(mutation.entityId);
     return 'applied';
   }
-  const payload = mutation.op === 'DELETE' ? {} : JSON.parse(mutation.payload) as Record<string, unknown>;
+  const payload = mutation.op === 'DELETE' ? {} : parseEntityPayload(mutation.payload);
+  if (!payload) return 'skipped';
   if (existing) {
     const incomingTs = mutation.op === 'DELETE' ? mutation.clientTs : String(payload['updatedAt'] ?? mutation.clientTs);
     if (losesToExisting(existing, incomingTs, mutation, winner)) return 'skipped';
