@@ -104,14 +104,14 @@ export function isCheckpointRequiredResponse(value: unknown): value is Checkpoin
     && isNonEmptyString(value.channel);
 }
 
-function isMaterializedRow(value: unknown): value is CheckpointMaterializedRow {
+export function isMaterializedRow(value: unknown): value is CheckpointMaterializedRow {
   return isRecord(value)
     && isNonEmptyString(value.entityType)
     && isNonEmptyString(value.entityId)
     && isJsonObject(value.payload);
 }
 
-function isMergeMetadata(value: unknown): value is CheckpointMergeMetadata {
+export function isMergeMetadata(value: unknown): value is CheckpointMergeMetadata {
   return isRecord(value)
     && isNonEmptyString(value.entityType)
     && isNonEmptyString(value.entityId)

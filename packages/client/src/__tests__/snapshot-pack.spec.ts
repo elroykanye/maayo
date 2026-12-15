@@ -74,6 +74,132 @@ describe('snapshot-pack activation', () => {
     expect(await db._cursors.get('org:1')).toMatchObject({ lastMutationId: 'm-9' });
   });
 
+  it('replaces an incomplete cached chunk during a resumed download', async () => {
+    const db = openDatabase(crypto.randomUUID(), { Student: 'id' });
+    const built = await pack();
+    const cache = new MemorySnapshotChunkCache();
+    const [first, ...remaining] = built.chunks;
+    await cache.put({ ...first, rows: first.rows.slice(0, 1) });
+    for (const chunk of remaining) await cache.put(chunk);
+    const fetchChunk = vi.fn(async (_reference, index: number) => built.chunks[index]);
+
+    try {
+      await installSnapshotPack(db, built.manifest, fetchChunk, {
+        expectedChannel: 'org:1', expectedProjectionKey: 'teacher:42',
+        expectedProjectionRevision: 'grants:7', supportedSchemaVersion: '3',
+        replaceEntityTypes: ['Student'], cache, now: clock,
+      });
+
+      expect(fetchChunk).toHaveBeenCalledTimes(1);
+      expect(await cache.get(first.digest)).toEqual(first);
+      expect(await db.table('Student').count()).toBe(5);
+    } finally {
+      await db.delete();
+    }
+  });
+
+  it('rejects an expired delivery before asking for its chunks', async () => {
+    const db = openDatabase(crypto.randomUUID(), { Student: 'id' });
+    const built = await pack();
+    const fetchChunk = vi.fn(async (_reference, index: number) => built.chunks[index]);
+    try {
+      await expect(installSnapshotPack(db, built.manifest, fetchChunk, {
+        expectedChannel: 'org:1', expectedProjectionKey: 'teacher:42',
+        expectedProjectionRevision: 'grants:7', supportedSchemaVersion: '3',
+        replaceEntityTypes: ['Student'], now: new Date('2026-09-24T02:00:00Z'),
+      })).rejects.toThrow(/expired/i);
+
+      expect(fetchChunk).not.toHaveBeenCalled();
+    } finally {
+      await db.delete();
+    }
+  });
+
+  it('keeps only complete chunks after an interrupted transfer and resumes from cache', async () => {
+    const db = openDatabase(crypto.randomUUID(), { Student: 'id' });
+    const built = await pack();
+    const cache = new MemorySnapshotChunkCache();
+    const options = {
+      expectedChannel: 'org:1', expectedProjectionKey: 'teacher:42',
+      expectedProjectionRevision: 'grants:7', supportedSchemaVersion: '3',
+      replaceEntityTypes: ['Student'], cache, now: clock, concurrency: 1,
+    };
+    try {
+      const pending = await enqueue(db, {
+        channel: 'org:1', entityType: 'Student', entityId: 'pending', op: 'CREATE',
+        payload: { id: 'pending' }, authorIdentityId: 'user-1',
+      });
+      await db.table('Student').put({ id: 'old' });
+      await expect(installSnapshotPack(db, built.manifest, async (_reference, index) => {
+        const chunk = built.chunks[index];
+        return index === 1 ? { ...chunk, rows: [] } : chunk;
+      }, options)).rejects.toThrow(/digest/i);
+
+      expect(await cache.get(built.chunks[0].digest)).toEqual(built.chunks[0]);
+      expect(await cache.get(built.chunks[1].digest)).toBeUndefined();
+      expect(await db.table('Student').toArray()).toEqual([{ id: 'old' }]);
+
+      const resumed = vi.fn(async (_reference, index: number) => built.chunks[index]);
+      await installSnapshotPack(db, built.manifest, resumed, options);
+      expect(resumed.mock.calls.map(([, index]) => index)).toEqual([1, 2]);
+      expect(await db.table('Student').count()).toBe(5);
+      expect(await db._outbox.get(pending.id)).toBeDefined();
+      expect(await db._cursors.get('org:1')).toMatchObject({ lastMutationId: 'm-9' });
+    } finally {
+      await db.delete();
+    }
+  });
+
+  it('cancels other chunk downloads after the first connection fails', async () => {
+    const db = openDatabase(crypto.randomUUID(), { Student: 'id' });
+    const built = await pack();
+    const aborted = vi.fn();
+    let notifySecond!: () => void;
+    const secondStarted = new Promise<void>((resolve) => { notifySecond = resolve; });
+    try {
+      await expect(installSnapshotPack(db, built.manifest, async (_reference, index, signal) => {
+        if (index === 0) {
+          await secondStarted;
+          throw new Error('Connection interrupted');
+        }
+        notifySecond();
+        return new Promise((_resolve, reject) => {
+          signal?.addEventListener('abort', () => {
+            aborted();
+            reject(signal.reason);
+          }, { once: true });
+        });
+      }, {
+        expectedChannel: 'org:1', expectedProjectionKey: 'teacher:42',
+        supportedSchemaVersion: '3', replaceEntityTypes: ['Student'], now: clock, concurrency: 2,
+      })).rejects.toThrow('Connection interrupted');
+      expect(aborted).toHaveBeenCalledTimes(1);
+      expect(await db._cursors.get('org:1')).toBeUndefined();
+    } finally {
+      await db.delete();
+    }
+  });
+
+  it('installs normally when the optional local cache is unavailable', async () => {
+    const db = openDatabase(crypto.randomUUID(), { Student: 'id' });
+    const built = await pack();
+    const cache = {
+      get: async () => { throw new Error('Cache is unavailable'); },
+      put: async () => { throw new Error('Cache storage is full'); },
+    };
+
+    try {
+      await installSnapshotPack(db, built.manifest, async (_reference, index) => built.chunks[index], {
+        expectedChannel: 'org:1', expectedProjectionKey: 'teacher:42',
+        supportedSchemaVersion: '3', replaceEntityTypes: ['Student'], now: clock, cache,
+      });
+      expect(await db.table('Student').count()).toBe(5);
+      expect(await db._cursors.get('org:1')).toMatchObject({ lastMutationId: 'm-9' });
+    } finally {
+      await db.delete();
+    }
+  });
+
   it('keeps the previous generation when integrity verification fails', async () => {
     const db = openDatabase(`snapshot-pack-failure-${Math.random()}`, { Student: 'id' });
     await db.table('Student').put({ id: 'old', value: 'safe' });

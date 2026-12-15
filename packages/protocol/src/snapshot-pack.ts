@@ -1,6 +1,6 @@
 import { canonicalJson } from './canonical-json';
 import type { Cursor } from './changes';
-import type { CheckpointMaterializedRow, CheckpointMergeMetadata } from './checkpoint';
+import { isMaterializedRow, isMergeMetadata, type CheckpointMaterializedRow, type CheckpointMergeMetadata } from './checkpoint';
 
 export const SNAPSHOT_PACK_PROTOCOL_VERSION = 2 as const;
 type SnapshotPackVersion = 1 | typeof SNAPSHOT_PACK_PROTOCOL_VERSION;
@@ -207,8 +207,18 @@ export async function verifySnapshotPack(
   chunks: readonly SnapshotPackChunk[],
   now = new Date(),
 ): Promise<void> {
+  await verifySnapshotPackManifest(manifest, now);
+  if (chunks.length !== manifest.chunks.length) throw new Error('Snapshot pack is incomplete');
+  for (let index = 0; index < chunks.length; index += 1) {
+    await verifySnapshotPackChunk(manifest, chunks[index], index);
+  }
+  verifySnapshotPackContents(manifest, chunks, now);
+}
+
+/** Validate a manifest before using any of its chunk references. */
+export async function verifySnapshotPackManifest(manifest: SnapshotPackManifest, now = new Date()): Promise<void> {
   if (!isSnapshotPackManifest(manifest)) throw new Error('Invalid snapshot pack manifest');
-  if (Date.parse(manifest.expiresAt) <= now.getTime()) throw new Error('Snapshot pack delivery expired');
+  assertSnapshotPackNotExpired(manifest, now);
   const core = {
     protocolVersion: manifest.protocolVersion,
     identity: manifest.identity,
@@ -220,25 +230,50 @@ export async function verifySnapshotPack(
   const manifestDigest = await sha256Hex(canonicalJson(core, manifest.protocolVersion));
   if (!constantTimeEqual(manifestDigest, manifest.integrity.manifestDigest)
     || manifest.generation !== manifestDigest) throw new Error('Snapshot pack manifest digest mismatch');
+}
+
+/** Verify one chunk against a previously verified manifest before caching it. */
+export async function verifySnapshotPackChunk(
+  manifest: SnapshotPackManifest,
+  chunk: SnapshotPackChunk,
+  index: number,
+): Promise<void> {
+  const reference = manifest.chunks[index];
+  if (!reference || !isRecord(chunk)
+    || !Array.isArray(chunk.rows) || !chunk.rows.every(isMaterializedRow)
+    || !Array.isArray(chunk.mergeMetadata) || !chunk.mergeMetadata.every(isMergeMetadata)) {
+    throw new Error(`Invalid snapshot chunk at index ${index}`);
+  }
+  const encoded = encodedChunk(chunk, manifest.protocolVersion);
+  const digest = await sha256HexBytes(encoded);
+  if (chunk.digest !== reference.digest || !constantTimeEqual(digest, reference.digest)) {
+    throw new Error(`Snapshot chunk digest mismatch at index ${index}`);
+  }
+  if (encoded.byteLength !== reference.byteLength
+    || chunk.rows.length !== reference.rowCount
+    || chunk.mergeMetadata.length !== reference.metadataCount) {
+    throw new Error(`Snapshot chunk metadata mismatch at index ${index}`);
+  }
+}
+
+/** Check expiration, completeness and cross-chunk uniqueness after individual chunk verification. */
+export function verifySnapshotPackContents(
+  manifest: SnapshotPackManifest,
+  chunks: readonly SnapshotPackChunk[],
+  now = new Date(),
+): void {
+  assertSnapshotPackNotExpired(manifest, now);
   if (chunks.length !== manifest.chunks.length) throw new Error('Snapshot pack is incomplete');
   const rowKeys = new Set<string>();
   const metadataKeys = new Set<string>();
-  for (let index = 0; index < chunks.length; index += 1) {
-    const chunk = chunks[index];
-    const reference = manifest.chunks[index];
-    const encoded = encodedChunk(chunk, manifest.protocolVersion);
-    const digest = await sha256HexBytes(encoded);
-    if (chunk.digest !== reference.digest || !constantTimeEqual(digest, reference.digest)) {
-      throw new Error(`Snapshot chunk digest mismatch at index ${index}`);
-    }
-    if (encoded.byteLength !== reference.byteLength
-      || chunk.rows.length !== reference.rowCount
-      || chunk.mergeMetadata.length !== reference.metadataCount) {
-      throw new Error(`Snapshot chunk metadata mismatch at index ${index}`);
-    }
+  for (const chunk of chunks) {
     assertUniqueChunkEntities(chunk.rows, rowKeys, 'row');
     assertUniqueChunkEntities(chunk.mergeMetadata, metadataKeys, 'merge metadata');
   }
+}
+
+function assertSnapshotPackNotExpired(manifest: SnapshotPackManifest, now: Date): void {
+  if (Date.parse(manifest.expiresAt) <= now.getTime()) throw new Error('Snapshot pack delivery expired');
 }
 
 function assertUniqueChunkEntities(

@@ -27,6 +27,9 @@ export {
   SNAPSHOT_PACK_PROTOCOL_VERSION,
   buildSnapshotPack,
   verifySnapshotPack,
+  verifySnapshotPackManifest,
+  verifySnapshotPackChunk,
+  verifySnapshotPackContents,
   snapshotPackCacheKey,
   isSnapshotPackManifest,
 } from './snapshot-pack';
