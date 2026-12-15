@@ -203,7 +203,7 @@ async function installCheckpointChunksCore(
     if (metaTable) {
       const otherOwnedRows = new Set(otherCursors.flatMap((cursor) => cursor.checkpointRows ?? []));
       const existingMetaKeys = clearWholeTables
-        ? await metaTable.toCollection().primaryKeys() as string[]
+        ? await metadataKeysForTables(db, metaTable, replaceEntityTypes)
         : previousOwnedRows
             .filter((key) => !otherOwnedRows.has(key))
             .map(parseCheckpointEntityKey)
@@ -298,7 +298,10 @@ export async function evictCheckpointChannel(
       // A shared row can contain a value written by the prior projection. Legacy
       // ownership and bounded history can also miss rows entirely.
       for (const table of tables.values()) await table.clear();
-      await metaTable?.clear();
+      if (metaTable) {
+        const keys = await metadataKeysForTables(db, metaTable, new Set(replaceEntityTypes));
+        if (keys.length > 0) await metaTable.bulkDelete(keys);
+      }
       await db._history.bulkDelete(remoteHistory.map((row) => row.id));
       await db._cursors.bulkPut(otherCursors.map((row) => ({
         ...row,
@@ -395,10 +398,26 @@ function normalizeRow(row: CheckpointRow): Record<string, unknown> {
   return { ...row.payload, id: row.entityId };
 }
 
+async function metadataKeysForTables(
+  db: MaayoDatabase,
+  table: Table<Record<string, unknown>, string>,
+  entityTypes: ReadonlySet<string>,
+): Promise<string[]> {
+  const replaced = [...entityTypes].map((name) => `${name}:`);
+  const protectedPrefixes = db.tables
+    .map(({ name }) => name)
+    .filter((name) => !entityTypes.has(name) && isReplicaEntityTable(name, [table.name]))
+    .map((name) => `${name}:`);
+  const keys = await table.toCollection().primaryKeys();
+  return keys.filter((key) => typeof key === 'string'
+    && replaced.some((prefix) => key.startsWith(prefix))
+    && !protectedPrefixes.some((prefix) => key.startsWith(prefix)));
+}
+
 function normalizeMergeMetadata(item: CheckpointMergeMetadata): Record<string, unknown> {
   return {
-    key: `${item.entityType}:${item.entityId}`,
     ...item.value,
+    key: `${item.entityType}:${item.entityId}`,
   };
 }
 
@@ -523,7 +542,7 @@ async function replaceRemoteHistory(
   if (limit === 0) return;
   const mutations = excludeLocalHistory(remoteHistory ?? [], all).slice(-limit);
   const receivedAt = new Date().toISOString();
-  const rows: HistoryRow[] = mutations.map((mutation) => ({ ...mutation, receivedAt, source: 'remote' }));
+  const rows: HistoryRow[] = mutations.map((mutation) => ({ ...mutation, channel, receivedAt, source: 'remote' }));
   if (rows.length > 0) await db._history.bulkPut(rows);
 }
 

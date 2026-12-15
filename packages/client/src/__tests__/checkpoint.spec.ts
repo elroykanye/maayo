@@ -402,6 +402,34 @@ describe('checkpoint storage configuration', () => {
     else expect(await db._history.get(remote.id)).toMatchObject({ source: 'remote' });
   });
 
+  it('clears checkpoint audit rows for descendants when the requested channel disables retention', async () => {
+    const audit = mutation({ id: 'school-audit', channel: 'org:1/school:1' });
+    const envelope = await checkpoint({ remoteHistory: [audit] });
+    await installCheckpoint(db, envelope, {
+      ...config, replaceEntityTypes: ['Student'], remoteHistoryLimit: 1,
+    });
+    expect(await db._history.get(audit.id)).toMatchObject({ channel: 'org:1' });
+
+    await installCheckpoint(db, envelope, {
+      ...config, replaceEntityTypes: ['Student'], remoteHistoryLimit: 0,
+    });
+    expect(await db._history.get(audit.id)).toBeUndefined();
+  });
+
+  it('leaves policy metadata for entity tables outside a fresh checkpoint', async () => {
+    const meta = db.table('_syncmeta');
+    await meta.bulkPut([
+      { key: 'Student:old', policy: 'LWW' },
+      { key: 'Enrollment:existing', policy: 'OR_SET' },
+    ]);
+    await installCheckpoint(db, await checkpoint(), {
+      ...config, replaceEntityTypes: ['Student'], metaTable: '_syncmeta',
+    });
+    expect(await meta.get('Student:old')).toBeUndefined();
+    expect(await meta.get('Student:s-1')).toMatchObject({ lastWrite: 'm-checkpoint' });
+    expect(await meta.get('Enrollment:existing')).toMatchObject({ policy: 'OR_SET' });
+  });
+
   it('requires entity tables and merge metadata to be configured separately', async () => {
     const envelope = await checkpoint();
     await expect(installCheckpoint(db, envelope, {
