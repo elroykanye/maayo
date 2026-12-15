@@ -34,6 +34,7 @@ interface EntityState {
   changed: boolean;
   deleted: boolean;
   winner?: Pick<Mutation, 'clientTs' | 'deviceId' | 'id'>;
+  historicalWinner?: Pick<Mutation, 'clientTs' | 'deviceId' | 'id'>;
   meta?: PolicyMeta;
   metaTouched: boolean;
 }
@@ -145,8 +146,8 @@ async function applyFoldedPage(
       for (const row of history) {
         if (row.channel && row.channel !== page.channel) continue;
         const state = states.get(entityKey(row.entityType, row.entityId));
-        if (state && (!state.winner || compareMutation(row, state.winner) > 0)) {
-          state.winner = row;
+        if (state && (!state.historicalWinner || compareMutation(row, state.historicalWinner) > 0)) {
+          state.historicalWinner = row;
         }
       }
     }
@@ -237,11 +238,12 @@ function foldPolicy(
 }
 
 function foldLww(state: EntityState, mutation: Mutation, softDelete: boolean): ApplyOutcome {
+  const knownWinner = state.winner ?? state.historicalWinner;
   if (mutation.op === 'DELETE' && !softDelete) {
-    if (state.row && losesToExisting(state.row, mutation.clientTs, mutation, state.winner)) {
+    if (state.row && losesToExisting(state.row, mutation.clientTs, mutation, state.winner, state.historicalWinner)) {
       return 'skipped';
     }
-    if (!state.row && state.winner && compareMutation(mutation, state.winner) <= 0) {
+    if (!state.row && knownWinner && compareMutation(mutation, knownWinner) <= 0) {
       return 'skipped';
     }
     state.row = undefined;
@@ -257,8 +259,8 @@ function foldLww(state: EntityState, mutation: Mutation, softDelete: boolean): A
     const incomingTs = mutation.op === 'DELETE'
       ? mutation.clientTs
       : String(payload['updatedAt'] ?? mutation.clientTs);
-    if (losesToExisting(state.row, incomingTs, mutation, state.winner)) return 'skipped';
-  } else if (state.winner && compareMutation(mutation, state.winner) <= 0) {
+    if (losesToExisting(state.row, incomingTs, mutation, state.winner, state.historicalWinner)) return 'skipped';
+  } else if (knownWinner && compareMutation(mutation, knownWinner) <= 0) {
     return 'skipped';
   }
 
@@ -276,10 +278,12 @@ function losesToExisting(
   incomingTs: string,
   mutation: Pick<Mutation, 'clientTs' | 'deviceId' | 'id'>,
   winner: Pick<Mutation, 'clientTs' | 'deviceId' | 'id'> | undefined,
+  historicalWinner: Pick<Mutation, 'clientTs' | 'deviceId' | 'id'> | undefined,
 ): boolean {
   const existingTs = String(row['updatedAt'] ?? row['deletedAt'] ?? winner?.clientTs ?? '');
   if (incomingTs < existingTs) return true;
-  return incomingTs === existingTs && Boolean(winner && compareMutation(mutation, winner) <= 0);
+  const tieBreaker = winner ?? historicalWinner;
+  return incomingTs === existingTs && Boolean(tieBreaker && compareMutation(mutation, tieBreaker) <= 0);
 }
 
 async function applyCustomPage(
@@ -296,9 +300,11 @@ async function applyCustomPage(
   const receivedAt = new Date().toISOString();
   for (const mutation of page.mutations) {
     const key = entityKey(mutation.entityType, mutation.entityId);
-    let winner = await resolveLwwWinner(db, page.channel, mutation, lwwWinners[key]);
+    const stored = lwwWinners[key];
+    let winner = stored ? fromStoredWinner(stored) : undefined;
+    const historicalWinner = winner ? undefined : await findHistoricalWinner(db, page.channel, mutation);
     const outcome = await options.applyMutation!(db, mutation, async () => {
-      const delegated = await applyDefaultOne(db, mutation, options.softDelete === true, winner);
+      const delegated = await applyDefaultOne(db, mutation, options.softDelete === true, winner, historicalWinner);
       if (delegated === 'applied') winner = mutation;
       return delegated;
     });
@@ -341,21 +347,23 @@ async function applyDefaultOne(
   mutation: Mutation,
   softDelete: boolean,
   winner: Pick<Mutation, 'clientTs' | 'deviceId' | 'id'> | undefined,
+  historicalWinner: Pick<Mutation, 'clientTs' | 'deviceId' | 'id'> | undefined,
 ): Promise<ApplyOutcome> {
   let table: Table<Record<string, unknown>, string>;
   try { table = db.table(mutation.entityType); } catch { return 'skipped'; }
   const existing = await table.get(mutation.entityId);
+  const knownWinner = winner ?? historicalWinner;
   if (mutation.op === 'DELETE' && !softDelete) {
-    if (existing && losesToExisting(existing, mutation.clientTs, mutation, winner)) return 'skipped';
-    if (!existing && winner && compareMutation(mutation, winner) <= 0) return 'skipped';
+    if (existing && losesToExisting(existing, mutation.clientTs, mutation, winner, historicalWinner)) return 'skipped';
+    if (!existing && knownWinner && compareMutation(mutation, knownWinner) <= 0) return 'skipped';
     await table.delete(mutation.entityId);
     return 'applied';
   }
   const payload = mutation.op === 'DELETE' ? {} : JSON.parse(mutation.payload) as Record<string, unknown>;
   if (existing) {
     const incomingTs = mutation.op === 'DELETE' ? mutation.clientTs : String(payload['updatedAt'] ?? mutation.clientTs);
-    if (losesToExisting(existing, incomingTs, mutation, winner)) return 'skipped';
-  } else if (winner && compareMutation(mutation, winner) <= 0) {
+    if (losesToExisting(existing, incomingTs, mutation, winner, historicalWinner)) return 'skipped';
+  } else if (knownWinner && compareMutation(mutation, knownWinner) <= 0) {
     return 'skipped';
   }
   await table.put(mutation.op === 'DELETE'
@@ -364,13 +372,11 @@ async function applyDefaultOne(
   return 'applied';
 }
 
-async function resolveLwwWinner(
+async function findHistoricalWinner(
   db: MaayoDatabase,
   channel: string,
   mutation: Mutation,
-  stored: LwwWinnerRow | undefined,
 ): Promise<Pick<Mutation, 'clientTs' | 'deviceId' | 'id'> | undefined> {
-  if (stored) return fromStoredWinner(stored);
   let winner: Pick<Mutation, 'clientTs' | 'deviceId' | 'id'> | undefined;
   const history = await db._history
     .where('[entityType+entityId]')
