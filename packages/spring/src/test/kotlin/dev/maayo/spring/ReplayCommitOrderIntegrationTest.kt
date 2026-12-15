@@ -22,8 +22,10 @@ import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.boot.test.context.TestConfiguration
 import org.springframework.context.annotation.Bean
 import org.springframework.jdbc.core.JdbcTemplate
+import org.springframework.orm.jpa.EntityManagerHolder
 import org.springframework.test.web.servlet.MockMvc
 import org.springframework.test.web.servlet.get
+import org.springframework.transaction.support.TransactionSynchronizationManager
 import java.sql.Connection
 import java.time.Instant
 import java.util.concurrent.CountDownLatch
@@ -42,6 +44,7 @@ class ReplayCommitOrderIntegrationTest {
     @Autowired lateinit var jdbc: JdbcTemplate
     @Autowired lateinit var repository: MaayoRepository
     @Autowired lateinit var jpa: MaayoMutationJpaRepository
+    @Autowired lateinit var entityManagerFactory: EntityManagerFactory
 
     @BeforeEach
     fun resetLog() {
@@ -89,16 +92,7 @@ class ReplayCommitOrderIntegrationTest {
 
     @Test
     fun `the append clock starts after legacy receipts and survives archiving the log`() {
-        val legacy = mutation(FIRST_ID)
-        val future = Instant.now().plusSeconds(300)
-        jpa.saveAllAndFlush(listOf(MaayoMutationRecord(
-            maayoId = legacy.id, channel = legacy.channel, entityType = legacy.entityType,
-            entityId = legacy.entityId, op = legacy.op, payload = legacy.payload,
-            authorIdentityId = legacy.authorIdentityId, deviceId = legacy.deviceId,
-            clientTs = Instant.parse(legacy.clientTs), receivedAt = future,
-        )))
-        val legacyReceipt = jpa.findAllByMaayoIdIn(listOf(legacy.id)).single().receivedAt
-
+        val legacyReceipt = seedLegacyReceipt()
         val firstOrdered = repository.insertOrRead(listOf(mutation(SECOND_ID))).single()
         assertTrue(firstOrdered.receivedAt > legacyReceipt)
         assertEquals(firstOrdered.receivedAt, repository.insertOrRead(listOf(firstOrdered.mutation)).single().receivedAt)
@@ -108,6 +102,40 @@ class ReplayCommitOrderIntegrationTest {
         assertTrue(next.receivedAt > firstOrdered.receivedAt)
         assertEquals(listOf(next.mutation.id), pull(Cursor(firstOrdered.mutation.id, firstOrdered.receivedAt.toString()))
             .mutations.map { it.id })
+    }
+
+    @Test
+    fun `a request-bound persistence context sees the receipt another writer committed`() {
+        seedLegacyReceipt()
+        val em = entityManagerFactory.createEntityManager()
+        val otherWriter = Executors.newSingleThreadExecutor()
+        TransactionSynchronizationManager.bindResource(entityManagerFactory, EntityManagerHolder(em))
+        try {
+            val first = repository.insertOrRead(listOf(mutation(SECOND_ID))).single()
+            val other = otherWriter.submit<SavedMutation> {
+                repository.insertOrRead(listOf(mutation("01HTEST0000000000000000192"))).single()
+            }.get(10, TimeUnit.SECONDS)
+            val last = repository.insertOrRead(listOf(mutation("01HTEST0000000000000000193"))).single()
+
+            assertTrue(first.receivedAt < other.receivedAt)
+            assertTrue(other.receivedAt < last.receivedAt)
+        } finally {
+            TransactionSynchronizationManager.unbindResource(entityManagerFactory)
+            em.close()
+            otherWriter.shutdownNow()
+        }
+    }
+
+    private fun seedLegacyReceipt(): Instant {
+        val legacy = mutation(FIRST_ID)
+        val future = Instant.now().plusSeconds(300)
+        jpa.saveAllAndFlush(listOf(MaayoMutationRecord(
+            maayoId = legacy.id, channel = legacy.channel, entityType = legacy.entityType,
+            entityId = legacy.entityId, op = legacy.op, payload = legacy.payload,
+            authorIdentityId = legacy.authorIdentityId, deviceId = legacy.deviceId,
+            clientTs = Instant.parse(legacy.clientTs), receivedAt = future,
+        )))
+        return jpa.findAllByMaayoIdIn(listOf(legacy.id)).single().receivedAt
     }
 
     private fun pull(cursor: Cursor? = null): ChangesResponse {

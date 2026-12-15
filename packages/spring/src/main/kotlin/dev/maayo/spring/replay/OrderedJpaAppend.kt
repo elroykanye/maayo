@@ -44,7 +44,10 @@ internal class OrderedJpaAppend(
     }
 
     private fun append(records: (Instant) -> List<MaayoMutationRecord>) = transaction.executeWithoutResult {
-        val clock = entityManager.find(MaayoReplayClock::class.java, REPLAY_CLOCK_ID, LockModeType.PESSIMISTIC_WRITE)
+        // Probe for the singleton without locking an empty key range. Refresh under
+        // the lock so a request-bound persistence context cannot reuse an old receipt.
+        val clock = entityManager.find(MaayoReplayClock::class.java, REPLAY_CLOCK_ID)
+            ?.also { entityManager.refresh(it, LockModeType.PESSIMISTIC_WRITE) }
             ?: createClock()
         val now = Instant.now().truncatedTo(ChronoUnit.MICROS)
         val receivedAt = clock.lastReceivedAt?.let {

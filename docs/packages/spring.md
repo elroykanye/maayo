@@ -235,6 +235,9 @@ CREATE TABLE maayo_replay_clock (
     id                 INTEGER      PRIMARY KEY,
     last_received_at   TIMESTAMP(6) WITH TIME ZONE
 );
+
+INSERT INTO maayo_replay_clock (id, last_received_at)
+SELECT 1, MAX(received_at) FROM maayo_mutations;
 ```
 
 The logical schema works across SQL databases, but this DDL uses PostgreSQL-style identity syntax;
@@ -242,23 +245,30 @@ adapt identity and timestamp types in host-managed MySQL, SQLite, or H2 migratio
 adapter translates PostgreSQL/H2 SQLSTATE `23505` and MySQL/MariaDB error `1062` to the typed
 duplicate conflict without treating other integrity violations as duplicates.
 
-On an existing deployment, pause writers before switching every Spring writer to the new
-adapter. Add `maayo_replay_clock` and keep microsecond precision on both receipt columns.
-The first ordered write seeds the clock from the highest receipt already in
-`maayo_mutations`. Keep the clock row when archiving mutations. If you have already
-archived higher receipts, initialize clock row `1` with the highest receipt ever issued
-before enabling writers. Existing cursors keep the same timestamp and mutation-ID format.
+On an existing deployment, pause writers and log archival while applying the migration.
+Add and seed `maayo_replay_clock` as shown above, and keep microsecond precision on both
+receipt columns. If you have already archived higher receipts, initialize clock row `1`
+with the highest receipt ever issued. Resume writers and archival after all Spring writers
+use the new adapter. Keep the clock row during future archival. When Hibernate creates an
+empty clock table in development, the first append seeds it from the current log. Existing
+cursors keep the same timestamp and mutation-ID format.
 
-The built-in adapter holds the clock row lock until its batch commits. A new batch always
-gets a receipt later than the last committed batch, even when the system clock stalls or
-moves backward. Duplicates keep their stored receipt. This serializes appends within a
-database while reads can run concurrently. For manual `JpaMaayoRepository` wiring, pass
-the matching `EntityManagerFactory` and JPA `PlatformTransactionManager` to enable the
-same behavior.
+The built-in adapter holds a row lock until its batch commits. A new batch always gets
+a receipt later than the last committed batch, even when
+the system clock stalls or moves backward. Duplicates keep their stored receipt. This
+serializes appends within a database while reads can run concurrently. For manual
+`JpaMaayoRepository` wiring, pass the matching `EntityManagerFactory` and JPA
+`PlatformTransactionManager` to enable the same behavior. When configuring the persistence
+unit manually, include `dev.maayo.spring.replay` in its entity scan.
 
 ---
 
 ## Testing
+
+Spring CI runs the PostgreSQL replay integration test against a disposable database.
+To run it locally, set `MAAYO_TEST_POSTGRES_URL` to an empty test database and provide
+`MAAYO_TEST_POSTGRES_USER` and `MAAYO_TEST_POSTGRES_PASSWORD` if needed. The test
+creates and drops tables in that database.
 
 ```kotlin
 @SpringBootTest
