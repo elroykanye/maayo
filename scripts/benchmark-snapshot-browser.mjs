@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -39,7 +39,6 @@ const timeoutMs = setting('MAAYO_BROWSER_TIMEOUT_MS', 120_000);
 const stalledChunkTimeoutMs = setting('MAAYO_BROWSER_STALLED_CHUNK_TIMEOUT_MS', 0, 0);
 const chrome = process.env.MAAYO_CHROME_PATH ?? 'google-chrome';
 const sandbox = process.env.MAAYO_CHROME_NO_SANDBOX !== '1';
-const browserVersion = execFileSync(chrome, ['--version'], { encoding: 'utf8', timeout: 5000 }).trim();
 if (rows <= chunkRows) throw new Error('MAAYO_BROWSER_ROWS must exceed MAAYO_BROWSER_CHUNK_ROWS');
 
 const channel = 'org:benchmark';
@@ -261,7 +260,7 @@ try {
     throw new Error('Retry byte count does not match the complete snapshot plus the interrupted prefix');
   }
   console.log(JSON.stringify({
-    profile: { browserVersion, userAgent: report.browser, platform: platform(), arch: arch(), cpu: cpus()[0]?.model,
+    profile: { browserVersion: report.browserVersion, userAgent: report.browser, platform: platform(), arch: arch(), cpu: cpus()[0]?.model,
       threads: availableParallelism(), memoryBytes: totalmem(), node: process.version, rows, chunkRows, chunkEncoding, samples, latencyMs, kibPerSecond, concurrency: 1, timeoutMs, sandbox,
       ...(quotaBytes ? { quotaBytes } : {}),
       ...(stalledChunkTimeoutMs ? { stalledChunkTimeoutMs } : {}),

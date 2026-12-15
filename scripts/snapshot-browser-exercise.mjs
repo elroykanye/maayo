@@ -151,7 +151,11 @@ try {
   const config = await fetch('/plan').then(response => response.json());
   const samples = [];
   for (const plan of config.plans) samples.push(await runSample(plan, config));
-  result = { ok: true, browser: navigator.userAgent, samples };
+  const agentDetails = await navigator.userAgentData?.getHighEntropyValues(['fullVersionList']).catch(() => undefined);
+  const brands = agentDetails?.fullVersionList ?? [];
+  const version = brands.find(({ brand }) => brand === 'Google Chrome')
+    ?? brands.find(({ brand }) => brand === 'Chromium');
+  result = { ok: true, browser: navigator.userAgent, browserVersion: version ? `${version.brand} ${version.version}` : null, samples };
 } catch (error) {
   result = { ok: false, error: error.stack ?? String(error) };
 }
