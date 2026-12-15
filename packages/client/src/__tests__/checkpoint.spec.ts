@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import 'fake-indexeddb/auto';
 import type { Mutation } from '@maayo/protocol';
+import springCheckpoint from '../../../spring/src/test/resources/checkpoint-wire-v2.json';
 import { openDatabase, type MaayoDatabase } from '../database';
 import {
   applyMutationPage,
@@ -66,6 +67,24 @@ beforeEach(() => {
     Enrollment: 'id',
     _syncmeta: 'key',
   });
+});
+
+it('installs the version 2 checkpoint shared with the Spring producer', async () => {
+  await installCheckpoint(db, springCheckpoint as unknown as CheckpointEnvelope, {
+    expectedChannel: 'org:1',
+    expectedProjectionKey: 'role:teacher:v3',
+    expectedProjectionRevision: 'grants:v1',
+    supportedSchemaVersion: '1',
+    replaceEntityTypes: ['Student'],
+    metaTable: '_syncmeta',
+  });
+  expect(await db.table('Student').get('s-1')).toMatchObject({
+    name: 'Élodie', grades: { Quiz: 0.000001, essay: [72, 0.0000001] },
+  });
+  expect(await db.table('_syncmeta').get('Student:s-1')).toMatchObject({
+    mutationId: 'm-checkpoint', details: { fields: ['Quiz', 'essay'], active: true },
+  });
+  expect(await db._cursors.get('org:1')).toMatchObject({ lastMutationId: 'm-checkpoint' });
 });
 
 describe('public bulk mutation-page apply', () => {

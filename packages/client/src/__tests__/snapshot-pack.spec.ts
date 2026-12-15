@@ -31,7 +31,8 @@ describe('snapshot-pack activation', () => {
       await installSnapshotPack(db, manifest, async (_reference, index) => chunks[index], {
         expectedChannel: 'org:1', expectedProjectionKey: 'teacher:42',
         expectedProjectionRevision: 'grants:7', supportedSchemaVersion: '3',
-        replaceEntityTypes: ['Student'], now: new Date('2026-09-24T00:01:00Z'),
+        replaceEntityTypes: ['Student'], supportedProtocolVersion: 2,
+        now: new Date('2026-09-24T00:01:00Z'),
       });
       expect(await db.table('Student').get('s-1')).toMatchObject({
         name: 'Élodie', grades: { final: 80, Quiz: 0.000001, essay: [72, 0.0000001] },

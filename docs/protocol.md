@@ -189,6 +189,14 @@ Return an authorized, integrity-checked materialization from one consistent serv
 checkpoint and its `throughCursor` must be captured atomically; the client installs it and requests
 changes strictly after that compound cursor.
 
+New clients request `checkpointVersion=2`. Spring returns version 2 when requested
+and keeps version 1 for callers that omit the parameter. Updated clients accept
+both versions, so a server can upgrade independently of its clients. For version 2,
+the SHA-256 checksum covers the complete unsigned envelope as canonical UTF-8 JSON.
+Object keys are sorted by UTF-16 code unit and numbers use ECMAScript serialization,
+the same JSON rules as version 2 snapshot packs. The version is part of the checksum
+and ETag, so an older cached response cannot validate a version 2 request.
+
 The envelope contains `protocolVersion`, `schemaVersion`, `channel`, `projectionKey`,
 `projectionRevision`, `throughCursor`, structured `rows`, per-entity `mergeMetadata`, and SHA-256
 `integrity`. Servers should support gzip or Brotli and projection-scoped ETags with private caching.

@@ -110,7 +110,7 @@ export async function installSnapshotPack(
     projectionKey: manifest.identity.projectionKey,
     projectionRevision: manifest.identity.projectionRevision,
     throughCursor: manifest.identity.throughCursor,
-  }, chunks, { ...options, expectedGeneration });
+  }, chunks, { ...options, expectedGeneration, supportedProtocolVersion: CHECKPOINT_PROTOCOL_VERSION });
   for (const metric of activationMetrics) {
     events.push(phaseEvent(metric.phase, metric.durationMs, chunks));
   }

@@ -1,4 +1,9 @@
-import type { BatchMutationsResponse, Mutation, RejectedMutation } from '@maayo/protocol';
+import {
+  CANONICAL_CHECKPOINT_PROTOCOL_VERSION,
+  type BatchMutationsResponse,
+  type Mutation,
+  type RejectedMutation,
+} from '@maayo/protocol';
 import {
   isRetiredProjection, openDatabase, ReplicaChangedError, type CursorRow, type MaayoDatabase, type UserTableSchema,
   type MigrationDef, type HistoryRow, type OutboxRow, type ReplicaGeneration,
@@ -14,7 +19,6 @@ import {
 import { TabCoordinator } from './leader';
 import { fetchWithTimeout } from './transport';
 import {
-  CHECKPOINT_PROTOCOL_VERSION,
   evictCheckpointChannel,
   installCheckpoint,
   type CheckpointEnvelope,
@@ -558,6 +562,7 @@ export class SyncEngine {
     const requiresBody = reason === 'required' || Boolean(cursor?.checkpointRequired);
     const url = new URL(`${this.config.baseUrl}/sync/checkpoint`);
     url.searchParams.set('channel', channel);
+    url.searchParams.set('checkpointVersion', String(config.supportedProtocolVersion ?? CANONICAL_CHECKPOINT_PROTOCOL_VERSION));
     const etag = requiresBody
       ? undefined
       : await this._checkpointEtag(channel, projectionKey, config);
@@ -617,7 +622,6 @@ export class SyncEngine {
       expectedProjectionKey: projectionKey,
       expectedProjectionRevision: projectionRevision,
       expectedGeneration: generation,
-      supportedProtocolVersion: CHECKPOINT_PROTOCOL_VERSION,
     });
     signal.throwIfAborted();
     this._emitTelemetry({

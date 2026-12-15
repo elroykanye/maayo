@@ -2,6 +2,12 @@ import type { Cursor } from './changes';
 
 /** Wire version of the optional checkpoint-clone capability. */
 export const CHECKPOINT_PROTOCOL_VERSION = 1 as const;
+export const CANONICAL_CHECKPOINT_PROTOCOL_VERSION = 2 as const;
+export type CheckpointProtocolVersion = typeof CHECKPOINT_PROTOCOL_VERSION | typeof CANONICAL_CHECKPOINT_PROTOCOL_VERSION;
+
+export function isCheckpointProtocolVersion(value: unknown): value is CheckpointProtocolVersion {
+  return value === CHECKPOINT_PROTOCOL_VERSION || value === CANONICAL_CHECKPOINT_PROTOCOL_VERSION;
+}
 
 /** Stable error code returned when the requested replay cursor was compacted. */
 export const CHECKPOINT_REQUIRED = 'CHECKPOINT_REQUIRED' as const;
@@ -43,7 +49,7 @@ export interface CheckpointIntegrity {
 
 /** Response body of the optional `GET /sync/checkpoint` endpoint. */
 export interface CheckpointEnvelope {
-  protocolVersion: typeof CHECKPOINT_PROTOCOL_VERSION;
+  protocolVersion: CheckpointProtocolVersion;
   schemaVersion: string;
   channel: string;
   /** Authorization/projection partition; never reuse a checkpoint across keys. */
@@ -80,7 +86,7 @@ export interface CheckpointRequiredResponse {
 
 export function isCheckpointEnvelope(value: unknown): value is CheckpointEnvelope {
   if (!isRecord(value)) return false;
-  if (value.protocolVersion !== CHECKPOINT_PROTOCOL_VERSION) return false;
+  if (!isCheckpointProtocolVersion(value.protocolVersion)) return false;
   if (!isNonEmptyString(value.schemaVersion)
     || !isNonEmptyString(value.channel)
     || !isNonEmptyString(value.projectionKey)
