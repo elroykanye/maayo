@@ -24,6 +24,9 @@ import org.springframework.web.bind.annotation.PathVariable
 import org.springframework.web.bind.annotation.PostMapping
 import org.springframework.web.bind.annotation.RequestBody
 import org.springframework.web.bind.annotation.RestController
+import java.io.IOException
+import java.io.UncheckedIOException
+import java.nio.file.Files
 import java.nio.file.Path
 import java.security.Principal
 import java.time.Instant
@@ -70,15 +73,16 @@ class BrowserReplicaIntegrationTest {
         val expectedCursor = fixture.snapshot().throughCursor
         assertEquals(1, seeded.map { it.receivedAt }.distinct().size, "Fixture must span a tied receipt timestamp")
         val log = temp.resolve("chromium.log")
+        val chromeTemp = Files.createDirectory(temp.resolve("chrome"))
         val chrome = System.getenv("MAAYO_CHROME_PATH") ?: "google-chrome"
         val args = mutableListOf(
             chrome, "--headless", "--no-first-run", "--disable-background-networking", "--disable-extensions",
-            "--enable-logging=stderr", "--user-data-dir=${temp.resolve("profile")}",
+            "--disable-breakpad", "--enable-logging=stderr", "--user-data-dir=${chromeTemp.resolve("profile")}",
         )
         if (System.getenv("MAAYO_CHROME_NO_SANDBOX") == "1") args += "--no-sandbox"
         args += "http://127.0.0.1:$port/browser-fixture"
         val browser = ProcessBuilder(args).redirectErrorStream(true).redirectOutput(log.toFile()).apply {
-            for (key in listOf("TMPDIR", "TMP", "TEMP")) environment()[key] = temp.toString()
+            for (key in listOf("TMPDIR", "TMP", "TEMP")) environment()[key] = chromeTemp.toString()
         }.start()
         try {
             val report = try {
@@ -98,10 +102,29 @@ class BrowserReplicaIntegrationTest {
             assertEquals(saved.receivedAt.toString(), report.path("finalCursor").path("lastReceivedAt").asText())
             println("Spring/Chromium snapshot and replay: $report")
         } finally {
+            val workers = browser.descendants().toList()
             browser.destroy()
             if (!browser.waitFor(3, TimeUnit.SECONDS)) {
                 browser.destroyForcibly()
                 check(browser.waitFor(3, TimeUnit.SECONDS)) { "Could not stop Chromium" }
+            }
+            workers.filter { it.isAlive }.forEach { it.destroy() }
+            deleteChromeTemp(chromeTemp)
+        }
+    }
+
+    private fun deleteChromeTemp(directory: Path) {
+        // Renderer processes may still be releasing profile files just after
+        // Chromium's main process exits. Retry cleanup without following links.
+        repeat(20) { retry ->
+            try {
+                Files.walk(directory).use { paths ->
+                    paths.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
+                }
+                return
+            } catch (error: Exception) {
+                if (retry == 19 || (error !is IOException && error !is UncheckedIOException)) throw error
+                Thread.sleep(100)
             }
         }
     }

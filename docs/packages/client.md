@@ -145,8 +145,9 @@ page to sync.
 
 The built-in merge is last-writer-wins on the effective timestamp (payload
 `updatedAt`, else `clientTs`). If the stored row has neither `updatedAt` nor
-`deletedAt`, its winner's `clientTs` comes from checkpoint metadata or mutation
-history. Equal timestamps compare the mutation identity `(deviceId, id)` against
+`deletedAt`, it uses the recorded winner's `clientTs`. The client recovers
+an identity from audit history when there is no recorded winner.
+Equal timestamps compare the mutation identity `(deviceId, id)` against
 the stored winner so replay order does not determine the result. With
 `softDelete: true`, DELETEs write a gated
 `{ id, deletedAt }` tombstone a newer upsert can resurrect, instead of an

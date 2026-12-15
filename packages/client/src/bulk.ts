@@ -145,9 +145,9 @@ async function applyFoldedPage(
     const metas = await metaTable.bulkGet(entries);
     [...states.values()].forEach((state, index) => { state.meta = metas[index]; });
   } else {
-    // A single compound-index read supplies tie-break identities for every row
-    // touched by the page; no per-mutation history lookup remains.
-    const pairs = [...states.keys()].map((key) => key.split('\u0000'));
+    // Audit history can include acknowledgements that did not materialize
+    // a row. Only consult it for legacy rows without a recorded winner.
+    const pairs = [...states.keys()].filter((key) => !lwwWinners[key]).map((key) => key.split('\u0000'));
     if (pairs.length > 0) {
       const history = await db._history.where('[entityType+entityId]').anyOf(pairs).toArray();
       for (const row of history) {
@@ -381,7 +381,8 @@ async function resolveLwwWinner(
   mutation: Mutation,
   stored: LwwWinnerRow | undefined,
 ): Promise<Pick<Mutation, 'clientTs' | 'deviceId' | 'id'> | undefined> {
-  let winner = stored ? fromStoredWinner(stored) : undefined;
+  if (stored) return fromStoredWinner(stored);
+  let winner: Pick<Mutation, 'clientTs' | 'deviceId' | 'id'> | undefined;
   const history = await db._history
     .where('[entityType+entityId]')
     .equals([mutation.entityType, mutation.entityId])

@@ -58,6 +58,7 @@ tasks.register<Test>("browserInteropTest") {
     testClassesDirs = sourceSets.test.get().output.classesDirs
     classpath = sourceSets.test.get().runtimeClasspath
     useJUnitPlatform { includeTags("browser-interop") }
+    testLogging { exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL }
     val repositoryRoot = projectDir.resolve("../..").canonicalFile
     systemProperty("maayo.repository.root", repositoryRoot.path)
     outputs.upToDateWhen { false }
