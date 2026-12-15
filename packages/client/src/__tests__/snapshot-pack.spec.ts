@@ -200,6 +200,32 @@ describe('snapshot-pack activation', () => {
     }
   });
 
+  it('isolates the references and chunks passed to transport and cache callbacks', async () => {
+    const db = openDatabase(crypto.randomUUID(), { Student: 'id' });
+    const built = await pack();
+    const cache = new MemorySnapshotChunkCache();
+    const put = vi.spyOn(cache, 'put');
+    const fetchChunk = vi.fn(async (_reference, index: number) => built.chunks[index]);
+
+    try {
+      await installSnapshotPack(db, built.manifest, fetchChunk, {
+        expectedChannel: 'org:1', expectedProjectionKey: 'teacher:42',
+        supportedSchemaVersion: '3', replaceEntityTypes: ['Student'],
+        now: clock, concurrency: 1, cache,
+      });
+
+      for (const [index, reference] of built.manifest.chunks.entries()) {
+        expect(fetchChunk.mock.calls[index][0]).toEqual(reference);
+        expect(fetchChunk.mock.calls[index][0]).not.toBe(reference);
+        expect(put.mock.calls[index][0]).toEqual(built.chunks[index]);
+        expect(put.mock.calls[index][0]).not.toBe(built.chunks[index]);
+      }
+      expect(await db.table('Student').count()).toBe(5);
+    } finally {
+      await db.delete();
+    }
+  });
+
   it('keeps the previous generation when integrity verification fails', async () => {
     const db = openDatabase(`snapshot-pack-failure-${Math.random()}`, { Student: 'id' });
     await db.table('Student').put({ id: 'old', value: 'safe' });

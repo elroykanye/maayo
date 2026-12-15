@@ -68,8 +68,9 @@ export async function installSnapshotPackFromHttp(
   manifestUrl.searchParams.set('channel', options.expectedChannel);
   const manifestResponse = await fetcher(manifestUrl, { headers, signal: options.signal });
   if (!manifestResponse.ok) throw new Error(`Snapshot manifest request failed: ${manifestResponse.status}`);
-  const manifest: unknown = await manifestResponse.json();
-  if (!isSnapshotPackManifest(manifest)) throw new Error('Invalid snapshot pack manifest');
+  const body: unknown = await manifestResponse.json();
+  if (!isSnapshotPackManifest(body)) throw new Error('Invalid snapshot pack manifest');
+  const manifest = structuredClone(body);
   if (manifest.identity.tenantId !== options.tenantId) throw new Error('Snapshot pack tenant mismatch');
   await installSnapshotPack(db, manifest, async (reference, _index, signal) => {
     const chunkUrl = new URL(`${options.baseUrl.replace(/\/$/, '')}/sync/snapshot-packs/chunks/${reference.digest}`);
@@ -85,12 +86,14 @@ export async function installSnapshotPackFromHttp(
 
 export async function installSnapshotPack(
   db: MaayoDatabase,
-  manifest: SnapshotPackManifest,
+  input: SnapshotPackManifest,
   fetchChunk: SnapshotChunkFetcher,
   options: SnapshotPackInstallOptions,
   signal?: AbortSignal,
 ): Promise<void> {
   signal?.throwIfAborted();
+  // Transport and cache callbacks may retain their inputs across asynchronous work.
+  const manifest = structuredClone(input);
   const expectedGeneration = options.expectedGeneration ?? await readReplicaGeneration(db, options.expectedChannel);
   const events: SnapshotPackInstallPhaseEvent[] = [];
   const started = nowMs();
@@ -173,14 +176,14 @@ async function acquireChunks(
         continue;
       }
 
-      const chunk = await fetchChunk(reference, index, download);
+      const chunk = structuredClone(await fetchChunk(structuredClone(reference), index, download));
       download.throwIfAborted();
       await verifySnapshotPackChunk(manifest, chunk, index);
       download.throwIfAborted();
       result[index] = chunk;
       if (cache) {
         try {
-          await cache.put(chunk);
+          await cache.put(structuredClone(chunk));
         } catch {
           // A full or unavailable cache does not prevent activation.
         }
@@ -204,8 +207,10 @@ async function readVerifiedCache(
   index: number,
 ): Promise<SnapshotPackChunk | undefined> {
   try {
-    const chunk = await cache.get(manifest.chunks[index].digest);
-    if (chunk) await verifySnapshotPackChunk(manifest, chunk, index);
+    const cached = await cache.get(manifest.chunks[index].digest);
+    if (!cached) return;
+    const chunk = structuredClone(cached);
+    await verifySnapshotPackChunk(manifest, chunk, index);
     return chunk;
   } catch {
     // Missing or unreadable content can be downloaded again from the current manifest.
