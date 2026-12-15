@@ -86,7 +86,9 @@ describe('deterministic LWW tie-break', () => {
 
   it.each([
     ['2026-09-01T00:00:00Z', '2026-09-01T00:00:00.001Z'],
+    ['2026-09-01T00:00:00Z', '2026-09-01t00:00:00.001z'],
     ['2026-09-01T01:00:00+01:00', '2026-09-01T00:00:00.000000001Z'],
+    ['2026-09-01T00:00:00Z', '2026-09-01T19:00:00.001+19:00'],
     ['2026-08-31T18:59:59.999999999-05:00', '2026-09-01T00:00:00Z'],
   ])('orders replay by the represented instant (%s before %s)', async (earlier, later) => {
     await callPull([makeMutation({ id: 'z-earlier', clientTs: earlier, payload: '{"name":"Earlier"}' })]);

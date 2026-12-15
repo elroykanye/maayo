@@ -237,7 +237,8 @@ function applyAppendOnly(
   if (m.op !== 'CREATE') {
     return { action: 'skip', meta: current }; // immutable ledger
   }
-  if (current.t === NO_CREATE_TUPLE.t || cmpTuple(tupleOf(m), asTuple(current)) < 0) {
+  const awaitingCreate = current.t === NO_CREATE_TUPLE.t && !current.d && !current.m && !current.head;
+  if (awaitingCreate || cmpTuple(tupleOf(m), asTuple(current)) < 0) {
     const next = { ...current, ...storedTuple(m), head: m.id };
     return { action: 'put', row: { ...payload, id: m.entityId }, meta: next };
   }

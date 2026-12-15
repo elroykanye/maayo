@@ -39,7 +39,7 @@ describe('policy fold convergence (order-independence per policy)', () => {
     const writes = [
       mut({ entityType: 'Course', entityId: 'offset', op: 'CREATE', clientTs: '2026-09-01T01:00:00+01:00',
         deviceId: 'A', id: 'offset-a', payload: '{"title":"A"}' }),
-      mut({ entityType: 'Course', entityId: 'offset', op: 'UPDATE', clientTs: '2026-09-01T00:00:00Z',
+      mut({ entityType: 'Course', entityId: 'offset', op: 'UPDATE', clientTs: '2026-09-01t00:00:00z',
         deviceId: 'B', id: 'offset-b', payload: '{"title":"B"}' }),
     ];
     expect(assertConverges(writes, fold)['Course#offset'].row?.['title']).toBe('B');
@@ -53,6 +53,16 @@ describe('policy fold convergence (order-independence per policy)', () => {
         id: 'offset-late', payload: '{"amount":2}' }),
     ];
     expect(assertConverges(writes, fold)['Payment#offset'].row?.['amount']).toBe(1);
+  });
+
+  it('APPEND_ONLY: existing history with a malformed clock remains distinguishable from empty metadata', () => {
+    const writes = [
+      mut({ entityType: 'Payment', entityId: 'legacy-clock', op: 'CREATE', clientTs: '\uffff',
+        id: 'legacy-clock', payload: '{"amount":1}' }),
+      mut({ entityType: 'Payment', entityId: 'legacy-clock', op: 'CREATE', clientTs: '2026-09-01T00:00:00Z',
+        id: 'valid-clock', payload: '{"amount":2}' }),
+    ];
+    expect(assertConverges(writes, fold)['Payment#legacy-clock'].row?.['amount']).toBe(1);
   });
 
   it('LWW: equal timestamps tie-break deterministically on (deviceId, id)', () => {
