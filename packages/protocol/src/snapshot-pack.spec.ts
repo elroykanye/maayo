@@ -58,6 +58,8 @@ describe('snapshot packs', () => {
       protocolVersion, maxRowsPerChunk: 1,
       createdAt: '2026-09-24T00:00:00.000Z', expiresAt: '2026-09-24T01:00:00.000Z',
     };
+    const encoder = new TextEncoder();
+    const encodeExpected = encoder.encode.bind(encoder);
     const encode = vi.spyOn(TextEncoder.prototype, 'encode');
     try {
       const pack = await buildSnapshotPack(identity, {
@@ -72,7 +74,7 @@ describe('snapshot packs', () => {
         for (const [index, { rows, mergeMetadata }] of built.chunks.entries()) {
           const canonical = canonicalJson({ rows, mergeMetadata }, protocolVersion);
           expect(encode.mock.calls.filter(([input]) => input === canonical)).toHaveLength(1);
-          expect(built.manifest.chunks[index].byteLength).toBe(Buffer.byteLength(canonical));
+          expect(built.manifest.chunks[index].byteLength).toBe(encodeExpected(canonical).byteLength);
         }
       }
     } finally {
