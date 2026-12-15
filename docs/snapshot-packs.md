@@ -113,6 +113,20 @@ cursor.
 | `MAAYO_BROWSER_LATENCY_MS` | `45` before each sync response |
 | `MAAYO_BROWSER_KIB_PER_SECOND` | `256` for chunk response bodies |
 | `MAAYO_BROWSER_TIMEOUT_MS` | `120000` for the browser run |
+| `MAAYO_BROWSER_QUOTA_BYTES` | `0`. Set to a positive byte count for one storage-pressure run |
+
+To check recovery from a real IndexedDB space limit in Chromium, run:
+
+```sh
+MAAYO_BROWSER_QUOTA_BYTES=131072 pnpm benchmark:snapshot-browser > snapshot-quota.json
+```
+
+This mode adds a notes field to each fixture row and sets the quota for the benchmark origin
+before opening the database. It requires the native IndexedDB transaction to abort with
+`QuotaExceededError` after downloading every chunk. The report also records the error exposed
+by the client. It verifies that the prior row, cursor, and pending edit survive, then removes
+the limit, retries with the same in-memory chunk cache, and verifies warm push and pull.
+Quota mode reports a single sample using Chromium's private DevTools pipe.
 
 The report includes individual timings, nearest-rank p50/p95/p99, response-body
 bytes written by the server, phase timings, and Chromium's origin storage and

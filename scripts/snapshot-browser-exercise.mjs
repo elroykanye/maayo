@@ -18,8 +18,18 @@ async function stats(baseUrl) {
   return fetch(`${baseUrl}/stats`).then(response => response.json());
 }
 
+async function storageQuota(action) {
+  const response = await fetch(`/quota/${action}`, { method: 'POST' });
+  const result = await response.json();
+  check(response.ok, `Could not ${action} Chromium storage quota: ${result.error}`);
+  return result.quota;
+}
+
 async function runSample(plan, config) {
-  const { identity, cursor, tailCursor, rows } = config;
+  const { identity, cursor, tailCursor, rows, quotaNotes } = config;
+  const hasQuota = plan.mode === 'quota';
+  const needsRetry = plan.mode !== 'cold';
+  const quotaBytes = hasQuota ? await storageQuota('limit') : null;
   const dbName = `maayo-benchmark-${plan.id}-${crypto.randomUUID()}`;
   const tables = { Student: 'id' };
   const db = openDatabase(dbName, tables);
@@ -40,27 +50,42 @@ async function runSample(plan, config) {
       payload: { name: 'Offline queued edit' }, authorIdentityId: 'benchmark',
     });
     let interruptedMs = null;
-    if (plan.interrupt) {
-      await db.table('Student').put({ id: 'prior', name: 'Existing replica' });
+    let errorName = null;
+    let nativeAbort = null;
+    if (needsRetry) {
+      const previousRow = { id: 'prior', name: 'Existing replica' };
+      await db.table('Student').put(previousRow);
       const previousCursor = {
         channel: identity.channel, lastMutationId: 'prior-head', lastReceivedAt: '2026-08-31T00:00:00Z',
       };
       await db._cursors.put(previousCursor);
+      const captureAbort = event => { nativeAbort = event.target.error?.name ?? null; };
+      const nativeDb = db.backendDB();
+      if (hasQuota) nativeDb.addEventListener('abort', captureAbort, { capture: true, once: true });
       const started = performance.now();
-      let interrupted = false;
       try {
         await installSnapshotPackFromHttp(db, options);
-      } catch {
-        interrupted = true;
+      } catch (error) {
+        errorName = error.name;
+      } finally {
+        if (hasQuota) nativeDb.removeEventListener('abort', captureAbort, true);
       }
       interruptedMs = performance.now() - started;
       const afterDrop = await stats(baseUrl);
-      check(interrupted && afterDrop.requests[0] === 1 && afterDrop.requests[1] === 1
-        && afterDrop.requests.slice(2).every(value => value === 0),
-      `The expected chunk interruption did not occur: ${JSON.stringify(afterDrop.requests)}`);
-      check(await db.table('Student').count() === 1 && await db.table('Student').get('prior'), 'Interruption changed the previous replica');
-      check(sameRecord(await db._cursors.get(identity.channel), previousCursor), 'Interruption advanced the cursor');
-      check(sameRecord(await db._outbox.get(edit.id), edit), 'Interruption changed the outbox');
+      if (hasQuota) {
+        check(errorName && nativeAbort === 'QuotaExceededError' && afterDrop.requests.every(value => value === 1),
+          `Expected an IndexedDB QuotaExceededError after downloading all chunks, got ${errorName} / ${nativeAbort}: ${JSON.stringify(afterDrop.requests)}`);
+        check(phases.length === 0, 'Failed activation reported committed phases');
+      } else {
+        check(errorName && afterDrop.requests[0] === 1 && afterDrop.requests[1] === 1
+          && afterDrop.requests.slice(2).every(value => value === 0),
+        `The expected chunk interruption did not occur: ${JSON.stringify(afterDrop.requests)}`);
+      }
+      check(await db.table('Student').count() === 1 && sameRecord(await db.table('Student').get('prior'), previousRow),
+        'Failed install changed the previous replica');
+      check(sameRecord(await db._cursors.get(identity.channel), previousCursor), 'Failed install changed the cursor');
+      check(await db._outbox.count() === 1 && sameRecord(await db._outbox.get(edit.id), edit), 'Failed install changed the outbox');
+      if (hasQuota) await storageQuota('release');
     }
 
     const started = performance.now();
@@ -70,7 +95,8 @@ async function runSample(plan, config) {
     check(stored.length === rows && stored.every(row => {
       const index = Number(row.id.slice('student-'.length));
       return Number.isInteger(index) && index >= 0 && index < rows && row.id === `student-${index}`
-        && row.name === `Student ${index}` && row.grade === index % 100;
+        && row.name === `Student ${index}` && row.grade === index % 100
+        && (!hasQuota || row.notes === `Row ${index}: ${quotaNotes}`);
     }), 'Stored rows do not match the snapshot');
     const activatedCursor = await db._cursors.get(identity.channel);
     check(activatedCursor.lastMutationId === cursor.lastMutationId
@@ -79,7 +105,7 @@ async function runSample(plan, config) {
     const after = await storageAndHeap();
 
     let catchUpMs = null;
-    if (plan.interrupt) {
+    if (needsRetry) {
       engine = new SyncEngine({ baseUrl, dbName, tables, channels: [identity.channel] });
       const began = performance.now();
       await engine.sync();
@@ -94,16 +120,17 @@ async function runSample(plan, config) {
     }
 
     const observed = await stats(baseUrl);
-    check(observed.requests.every((count, index) => count === (plan.interrupt && index === 1 ? 2 : 1)),
+    check(observed.requests.every((count, index) => count === (plan.mode === 'resume' && index === 1 ? 2 : 1)),
       'A completed chunk was fetched again or a missing chunk was skipped');
-    if (plan.interrupt) {
+    if (needsRetry) {
       check(observed.pushes.length === 1 && observed.pushes[0].length === 1 && observed.pushes[0][0] === edit.id,
         'Warm sync sent the wrong queued edits');
       check(observed.cursors.length === 1 && observed.cursors[0].lastMutationId === cursor.lastMutationId
         && observed.cursors[0].lastReceivedAt === cursor.lastReceivedAt, 'Warm replay used the wrong compound cursor');
     }
     return {
-      mode: plan.interrupt ? 'resume' : 'cold', installMs, interruptedMs, catchUpMs,
+      mode: plan.mode, installMs, interruptedMs, catchUpMs,
+      ...(hasQuota ? { quotaBytes, errorName, nativeAbort } : {}),
       chunkBodyBytes: observed.chunkBodyBytes,
       manifestBodyBytes: observed.manifestBodyBytes,
       warmBodyBytes: observed.warmBodyBytes,

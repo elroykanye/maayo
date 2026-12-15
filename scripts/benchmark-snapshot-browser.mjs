@@ -6,6 +6,7 @@ import { arch, availableParallelism, cpus, platform, tmpdir, totalmem } from 'no
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { buildSnapshotPack } from '../packages/protocol/dist/index.js';
+import { controlStorageQuota } from './snapshot-browser-quota.mjs';
 
 function setting(name, fallback, minimum = 1) {
   const value = Number(process.env[name] ?? fallback);
@@ -17,7 +18,9 @@ function setting(name, fallback, minimum = 1) {
 
 const rows = setting('MAAYO_BROWSER_ROWS', 3000);
 const chunkRows = setting('MAAYO_BROWSER_CHUNK_ROWS', 250);
-const samples = setting('MAAYO_BROWSER_SAMPLES', 7);
+const quotaBytes = setting('MAAYO_BROWSER_QUOTA_BYTES', 0, 0);
+const quotaNotes = quotaBytes ? 'Snapshot storage pressure. '.repeat(32) : null;
+const samples = quotaBytes ? 1 : setting('MAAYO_BROWSER_SAMPLES', 7);
 const stopping = new AbortController();
 const pace = (ms) => delay(ms, undefined, { signal: stopping.signal });
 const latencyMs = setting('MAAYO_BROWSER_LATENCY_MS', 45, 0);
@@ -38,7 +41,10 @@ const identity = {
 const entities = Array.from({ length: rows }, (_, index) => ({
   entityType: 'Student',
   entityId: `student-${index}`,
-  payload: { name: `Student ${index}`, grade: index % 100 },
+  payload: {
+    name: `Student ${index}`, grade: index % 100,
+    ...(quotaNotes ? { notes: `Row ${index}: ${quotaNotes}` } : {}),
+  },
 }));
 const tail = {
   id: tailCursor.lastMutationId, channel, entityType: 'Student', entityId: 'student-tail',
@@ -53,9 +59,9 @@ const pack = await buildSnapshotPack(identity, { rows: entities, mergeMetadata: 
 const manifestBody = Buffer.from(JSON.stringify(pack.manifest));
 const chunks = pack.chunks.map(chunk => Buffer.from(JSON.stringify(chunk)));
 const indexByDigest = new Map(pack.chunks.map(({ digest }, index) => [digest, index]));
-const plans = Array.from({ length: samples }, (_, index) => [
-  { id: `cold-${index}`, interrupt: false },
-  { id: `resume-${index}`, interrupt: true },
+const plans = quotaBytes ? [{ id: 'quota', mode: 'quota' }] : Array.from({ length: samples }, (_, index) => [
+  { id: `cold-${index}`, mode: 'cold' },
+  { id: `resume-${index}`, mode: 'resume' },
 ]).flat();
 const states = new Map(plans.map(item => [item.id, {
   ...item, requests: chunks.map(() => 0), chunkBodyBytes: 0, manifestBodyBytes: 0, warmBodyBytes: 0,
@@ -115,6 +121,7 @@ async function deliverChunk(response, state, index, cut) {
 }
 
 const result = Promise.withResolvers();
+let setQuota;
 const server = createServer(async (request, response) => {
   try {
     const url = new URL(request.url, 'http://localhost');
@@ -123,7 +130,11 @@ const server = createServer(async (request, response) => {
     } else if (staticFiles.has(url.pathname)) {
       response.writeHead(200, { 'Content-Type': 'text/javascript' }).end(staticFiles.get(url.pathname));
     } else if (url.pathname === '/plan') {
-      json(response, { plans, rows, identity, cursor, tailCursor });
+      json(response, { plans, rows, identity, cursor, tailCursor, quotaNotes });
+    } else if (quotaBytes && request.method === 'POST' && url.pathname === '/quota/limit') {
+      json(response, await setQuota(quotaBytes));
+    } else if (quotaBytes && request.method === 'POST' && url.pathname === '/quota/release') {
+      json(response, await setQuota());
     } else if (url.pathname === '/result' && request.method === 'POST') {
       const report = await body(request);
       json(response, { received: true });
@@ -143,7 +154,7 @@ const server = createServer(async (request, response) => {
         const index = indexByDigest.get(routeParts.at(-1));
         if (index === undefined) return json(response, { error: 'Unknown chunk' }, 404);
         state.requests[index]++;
-        await deliverChunk(response, state, index, state.interrupt && index === 1 && state.requests[index] === 1);
+        await deliverChunk(response, state, index, state.mode === 'resume' && index === 1 && state.requests[index] === 1);
       } else if (route === 'sync/mutations' && request.method === 'POST') {
         const requestBody = await body(request);
         const ids = requestBody.mutations.map(({ id: mutationId }) => mutationId);
@@ -191,10 +202,13 @@ try {
   const args = ['--headless', '--no-first-run', '--disable-background-networking', '--disable-extensions',
     `--user-data-dir=${profile}`];
   if (!sandbox) args.push('--no-sandbox');
-  browser = spawn(chrome, [...args, `http://127.0.0.1:${server.address().port}`], {
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  if (quotaBytes) args.push('--remote-debugging-pipe');
+  browser = spawn(chrome, [...args, origin], {
     env: { ...process.env, TMPDIR: profile, TEMP: profile, TMP: profile },
-    stdio: ['ignore', 'ignore', 'pipe'],
+    stdio: quotaBytes ? ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'] : ['ignore', 'ignore', 'pipe'],
   });
+  if (quotaBytes) setQuota = controlStorageQuota(browser, origin);
   let browserErrors = '';
   browser.stderr.setEncoding('utf8');
   browser.stderr.on('data', chunk => { browserErrors = (browserErrors + chunk).slice(-2500); });
@@ -212,11 +226,19 @@ try {
   if (!report.ok) throw new Error(report.error);
   const cold = report.samples.filter(item => item.mode === 'cold');
   const resumed = report.samples.filter(item => item.mode === 'resume');
-  if (cold.length !== samples || resumed.length !== samples) throw new Error('Incomplete browser benchmark result');
+  const [quota] = report.samples.filter(item => item.mode === 'quota');
+  if (quotaBytes ? report.samples.length !== 1 || !quota : cold.length !== samples || resumed.length !== samples) {
+    throw new Error('Incomplete browser benchmark result');
+  }
   console.log(JSON.stringify({
     profile: { browserVersion, userAgent: report.browser, platform: platform(), arch: arch(), cpu: cpus()[0]?.model,
-      threads: availableParallelism(), memoryBytes: totalmem(), node: process.version, rows, chunkRows, samples, latencyMs, kibPerSecond, concurrency: 1, timeoutMs, sandbox },
-    milliseconds: {
+      threads: availableParallelism(), memoryBytes: totalmem(), node: process.version, rows, chunkRows, samples, latencyMs, kibPerSecond, concurrency: 1, timeoutMs, sandbox,
+      ...(quotaBytes ? { quotaBytes } : {}) },
+    milliseconds: quota ? {
+      quotaFailure: quota.interruptedMs,
+      retry: quota.installMs,
+      warmCatchUp: quota.catchUpMs,
+    } : {
       cold: summarize(cold.map(item => item.installMs)),
       interruptedAttempt: summarize(resumed.map(item => item.interruptedMs)),
       retry: summarize(resumed.map(item => item.installMs)),
