@@ -143,6 +143,9 @@ The built-in merge is last-writer-wins on the effective timestamp (payload
 `updatedAt`, else `clientTs`). If the stored row has neither `updatedAt` nor
 `deletedAt`, it uses the recorded winner's `clientTs`. The client recovers
 an identity from audit history when there is no recorded winner.
+Replay uses recorded materialization and remote history to decide whether a
+missing row should be restored. An acknowledged local write can add the row
+while retaining its original push receipt.
 Equal timestamps compare the mutation identity `(deviceId, id)` against
 the stored winner so replay order does not determine the result. With
 `softDelete: true`, DELETEs write a gated
@@ -173,6 +176,11 @@ operational replacement. Reopening a live name with incompatible table or migrat
 throws instead of silently reusing the wrong schema.
 
 ### Built-in tables
+
+Maayo owns the schemas for `_outbox`, `_cursors`, and `_history`. Keep them out
+of application schema and migration store declarations. Pulled changes only
+materialize entity data. Keep merge metadata in its own table outside checkpoint
+replacement lists, including when using a custom metadata table name.
 
 | Table | Key | Indexes | Description |
 |-------|-----|---------|-------------|

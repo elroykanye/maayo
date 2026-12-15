@@ -1,7 +1,7 @@
 import { createServer, type Server } from 'node:http';
 import { afterEach, describe, expect, it } from 'vitest';
 import 'fake-indexeddb/auto';
-import type { BatchMutationsResponse } from '@maayo/protocol';
+import type { BatchMutationsResponse, ChangesResponse, Mutation } from '@maayo/protocol';
 import { SyncEngine } from '../engine';
 import { enqueue } from '../outbox';
 
@@ -14,6 +14,37 @@ afterEach(async () => {
 });
 
 describe('SyncEngine HTTP boundary', () => {
+  it('keeps a local receipt after the server echoes the change over HTTP', async () => {
+    const receivedAt = '2026-09-02T12:00:00.000Z';
+    const channel = 'org:wire';
+    let written!: Mutation;
+    const baseUrl = await startServer(
+      (ids) => ({ accepted: ids.map((id) => ({ id, receivedAt })), rejected: [] }),
+      () => ({
+        channel, mutations: [written], hasMore: false,
+        cursor: { lastMutationId: written.id, lastReceivedAt: receivedAt },
+      }),
+    );
+    const engine = new SyncEngine({
+      baseUrl, dbName: crypto.randomUUID(), channels: [channel], tables: { Note: 'id' },
+    });
+    try {
+      written = await enqueue(engine.db, {
+        channel, entityType: 'Note', entityId: 'note-a',
+        op: 'CREATE', payload: { title: 'Ada' }, authorIdentityId: 'user-1',
+      });
+      await engine.db.table('Note').put({ id: written.entityId, title: 'Local draft' });
+      await engine.sync();
+      expect(engine.status).toBe('idle');
+      expect(await engine.db._outbox.count()).toBe(0);
+      expect(await engine.db.table('Note').get('note-a')).toMatchObject({ title: 'Ada' });
+      expect(await engine.db._history.get(written.id)).toMatchObject({ receivedAt, source: 'local' });
+    } finally {
+      engine.stop();
+      await engine.db.delete();
+    }
+  });
+
   it('times out a stalled response body over TCP and retries the preserved row', async () => {
     const pushedIds: string[][] = [];
     const baseUrl = await startStalledBodyServer(pushedIds);
@@ -149,8 +180,14 @@ async function startStalledBodyServer(pushedIds: string[][]): Promise<string> {
 
 async function startServer(
   responseFor: (ids: string[]) => BatchMutationsResponse,
+  changesFor?: () => ChangesResponse,
 ): Promise<string> {
   const server = createServer(async (request, response) => {
+    if (request.method === 'GET' && request.url?.startsWith('/sync/changes?') && changesFor) {
+      response.writeHead(200, { 'Content-Type': 'application/json' });
+      response.end(JSON.stringify(changesFor()));
+      return;
+    }
     if (request.method !== 'POST' || request.url !== '/sync/mutations') {
       response.writeHead(404).end();
       return;

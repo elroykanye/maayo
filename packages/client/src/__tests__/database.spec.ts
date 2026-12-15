@@ -44,3 +44,12 @@ describe('openDatabase registry lifecycle', () => {
     reopened.close();
   });
 });
+
+describe('internal store schema ownership', () => {
+  it.each(['_outbox', '_cursors', '_history'])('keeps %s under the client schema', (table) => {
+    expect(() => openDatabase(crypto.randomUUID(), { [table]: 'id' })).toThrow(/internal store/);
+    expect(() => openDatabase(crypto.randomUUID(), {}, [
+      { version: 1, stores: { [table]: null } },
+    ])).toThrow(/internal store/);
+  });
+});

@@ -49,6 +49,8 @@ export type ApplyMutationHook = (
 
 export interface PullOptions {
   /** @internal */
+  checkpointMetaTable?: string;
+  /** @internal */
   expectedGeneration?: ReplicaGeneration;
   /** @internal */
   projection?: ApplyMutationPageOptions['projection'];

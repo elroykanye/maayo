@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import 'fake-indexeddb/auto';
 import { openDatabase } from '../database';
+import { applyMutationPage } from '../bulk';
 import { enqueue, markSynced, purgeSynced } from '../outbox';
 import type { MaayoDatabase } from '../database';
 
@@ -38,6 +39,26 @@ describe('local mutation history', () => {
     expect(await db._outbox.count()).toBe(0);
     const entries = await db._history.where('[entityType+entityId]').equals(['Student', 'stu-2']).toArray();
     expect(entries).toHaveLength(1);
+  });
+
+  it.each([0, 1, Infinity])('preserves the original receipt when a local change is replayed with history limit %s', async (limit) => {
+    const row = await enqueue(db, {
+      channel: 'org:1', entityType: 'student', entityId: 'stu-echo',
+      op: 'CREATE', payload: { name: 'Ada' }, authorIdentityId: 'u1',
+    });
+    await db.table('student').put({ id: row.entityId, name: 'Local draft' });
+    const receivedAt = '2026-09-02T00:00:00.000Z';
+    await markSynced(db, [row.id], receivedAt);
+    await purgeSynced(db);
+
+    const cursor = { lastMutationId: row.id, lastReceivedAt: receivedAt };
+    await applyMutationPage(db, { channel: row.channel, mutations: [row], cursor }, {
+      remoteHistoryLimit: limit,
+    });
+
+    expect(await db.table('student').get(row.entityId)).toMatchObject({ name: 'Ada' });
+    expect(await db._history.get(row.id)).toMatchObject({ source: 'local', receivedAt });
+    expect(await db._cursors.get(row.channel)).toMatchObject(cursor);
   });
 
   it('returns multiple mutations for same record in order', async () => {
