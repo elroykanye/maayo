@@ -86,3 +86,37 @@ Endpoints are `GET /sync/snapshot-packs/manifest?channel=...` and `GET /sync/sna
 - Keep outbound mutations in `_outbox`; generation activation and eviction do not include that table.
 
 Run `pnpm benchmark:snapshot-packs`. Set `MAAYO_SNAPSHOT_SIZES`, `MAAYO_SNAPSHOT_SAMPLES`, and `MAAYO_SNAPSHOT_CHUNK_ROWS` for bounded evidence runs. The report includes every sample, p50/p95/p99, per-phase timings, raw and compressed payload sizes, runtime/storage/network descriptors, and correctness/integrity/outbox checks. Run large tiers separately so each completed result is preserved.
+
+## Browser recovery benchmark
+
+Run with Node 22+ and a local Chromium installation. The runner starts a temporary
+browser profile and a loopback HTTP server.
+
+```sh
+pnpm build:client
+pnpm benchmark:snapshot-browser > snapshot-browser.json
+```
+
+The default run measures seven cold installs and seven interrupted downloads
+of 3,000 rows, with 250 rows per chunk. Each interrupted sample drops part of
+the second response, resumes with the same cache, and then performs an ordinary
+push and pull. The checks cover every installed row, the previous replica and
+cursor after interruption, the pending edit, chunk reuse, and the next replay
+cursor.
+
+| Environment variable | Default |
+| --- | --- |
+| `MAAYO_CHROME_PATH` | `google-chrome` on PATH |
+| `MAAYO_BROWSER_ROWS` | `3000` |
+| `MAAYO_BROWSER_CHUNK_ROWS` | `250` |
+| `MAAYO_BROWSER_SAMPLES` | `7` |
+| `MAAYO_BROWSER_LATENCY_MS` | `45` before each sync response |
+| `MAAYO_BROWSER_KIB_PER_SECOND` | `256` for chunk response bodies |
+| `MAAYO_BROWSER_TIMEOUT_MS` | `120000` for the full run |
+
+The report includes individual timings, nearest-rank p50/p95/p99, response-body
+bytes, phase timings, and Chromium's origin storage and approximate JS heap
+estimates. The chunks use one transfer at a time over loopback with a simulated
+response delay and bandwidth cap. Compare reports with the same profile.
+Containers without a usable Chromium sandbox can opt in to
+`MAAYO_CHROME_NO_SANDBOX=1` in an isolated test environment.

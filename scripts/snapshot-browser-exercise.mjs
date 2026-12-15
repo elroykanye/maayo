@@ -1,0 +1,118 @@
+import { enqueue, installSnapshotPackFromHttp, MemorySnapshotChunkCache, openDatabase, SyncEngine } from '@maayo/client';
+
+function check(condition, reason) {
+  if (!condition) throw new Error(reason);
+}
+
+async function storageAndHeap() {
+  const estimate = await navigator.storage.estimate();
+  return { originStorageBytes: estimate.usage ?? null, approximateHeapBytes: performance.memory?.usedJSHeapSize ?? null };
+}
+
+async function stats(baseUrl) {
+  return fetch(`${baseUrl}/stats`).then(response => response.json());
+}
+
+async function runSample(plan, config) {
+  const { identity, cursor, tailCursor, rows } = config;
+  const dbName = `maayo-benchmark-${plan.id}-${crypto.randomUUID()}`;
+  const tables = { Student: 'id' };
+  const db = openDatabase(dbName, tables);
+  const baseUrl = `${location.origin}/${plan.id}`;
+  const phases = [];
+  const cache = new MemorySnapshotChunkCache();
+  const options = {
+    baseUrl, tenantId: identity.tenantId, expectedChannel: identity.channel,
+    expectedProjectionKey: identity.projectionKey, expectedProjectionRevision: identity.projectionRevision,
+    supportedSchemaVersion: identity.schemaVersion,
+    replaceEntityTypes: ['Student'], concurrency: 1, cache, onPhase: event => phases.push(event),
+  };
+  let engine;
+  try {
+    const before = await storageAndHeap();
+    const edit = await enqueue(db, {
+      channel: identity.channel, entityType: 'Student', entityId: 'queued', op: 'CREATE',
+      payload: { name: 'Offline queued edit' }, authorIdentityId: 'benchmark',
+    });
+    let interruptedMs = null;
+    if (plan.interrupt) {
+      await db.table('Student').put({ id: 'prior', name: 'Existing replica' });
+      await db._cursors.put({ channel: identity.channel, lastMutationId: 'prior-head', lastReceivedAt: '2026-08-31T00:00:00Z' });
+      const started = performance.now();
+      let interrupted = false;
+      try {
+        await installSnapshotPackFromHttp(db, options);
+      } catch {
+        interrupted = true;
+      }
+      interruptedMs = performance.now() - started;
+      const afterDrop = await stats(baseUrl);
+      check(interrupted && afterDrop.requests[0] === 1 && afterDrop.requests[1] === 1
+        && afterDrop.requests.slice(2).every(value => value === 0),
+      `The expected chunk interruption did not occur: ${JSON.stringify(afterDrop.requests)}`);
+      check(await db.table('Student').count() === 1 && await db.table('Student').get('prior'), 'Interruption changed the previous replica');
+      check((await db._cursors.get(identity.channel)).lastMutationId === 'prior-head', 'Interruption advanced the cursor');
+      check((await db._outbox.get(edit.id))?.payload === edit.payload, 'Interruption changed the outbox');
+    }
+
+    const started = performance.now();
+    await installSnapshotPackFromHttp(db, options);
+    const installMs = performance.now() - started;
+    const stored = await db.table('Student').toArray();
+    check(stored.length === rows && stored.every(row => {
+      const index = Number(row.id.slice('student-'.length));
+      return Number.isInteger(index) && index >= 0 && index < rows && row.id === `student-${index}`
+        && row.name === `Student ${index}` && row.grade === index % 100;
+    }), 'Stored rows do not match the snapshot');
+    check((await db._cursors.get(identity.channel)).lastMutationId === cursor.lastMutationId, 'Snapshot cursor is missing');
+    check((await db._outbox.get(edit.id))?.payload === edit.payload, 'Snapshot activation changed the outbox');
+    const after = await storageAndHeap();
+
+    let catchUpMs = null;
+    if (plan.interrupt) {
+      engine = new SyncEngine({ baseUrl, dbName, tables, channels: [identity.channel] });
+      const began = performance.now();
+      await engine.sync();
+      catchUpMs = performance.now() - began;
+      check(engine.status === 'idle', `Warm sync ended with status ${engine.status}`);
+      check((await db._cursors.get(identity.channel)).lastMutationId === tailCursor.lastMutationId, 'Warm sync skipped the tail cursor');
+      check(await db.table('Student').count() === rows + 1 && await db.table('Student').get('student-tail'),
+        'Warm replay did not preserve the snapshot and apply the new row');
+      check(await db._outbox.count() === 0 && await db._history.get(edit.id), 'Warm sync did not acknowledge the queued edit');
+    }
+
+    const observed = await stats(baseUrl);
+    check(observed.requests.every((count, index) => count === (plan.interrupt && index === 1 ? 2 : 1)),
+      'A completed chunk was fetched again or a missing chunk was skipped');
+    if (plan.interrupt) {
+      check(observed.pushes.length === 1 && observed.pushes[0].length === 1 && observed.pushes[0][0] === edit.id,
+        'Warm sync sent the wrong queued edits');
+      check(observed.cursors.length === 1 && observed.cursors[0].lastMutationId === cursor.lastMutationId
+        && observed.cursors[0].lastReceivedAt === cursor.lastReceivedAt, 'Warm replay used the wrong compound cursor');
+    }
+    return {
+      mode: plan.interrupt ? 'resume' : 'cold', installMs, interruptedMs, catchUpMs,
+      chunkBodyBytes: observed.chunkBodyBytes,
+      manifestBodyBytes: observed.manifestBodyBytes,
+      warmBodyBytes: observed.warmBodyBytes,
+      chunkRequests: observed.requests,
+      storageBefore: before, storageAfter: after, phases,
+    };
+  } finally {
+    engine?.stop();
+    await db.delete();
+  }
+}
+
+let result;
+try {
+  const config = await fetch('/plan').then(response => response.json());
+  const samples = [];
+  for (const plan of config.plans) samples.push(await runSample(plan, config));
+  result = { ok: true, browser: navigator.userAgent, samples };
+} catch (error) {
+  result = { ok: false, error: error.stack ?? String(error) };
+}
+await fetch('/result', {
+  method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(result),
+});
