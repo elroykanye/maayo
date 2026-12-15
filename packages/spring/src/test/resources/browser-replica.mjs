@@ -112,7 +112,11 @@ async function recoverAfterArchive() {
         request.conditional = new Headers(init.headers).has('If-None-Match');
         request.version = searchParams.get('checkpointVersion');
         request.receiptBeforeActivation = (await db._outbox.get(edit.id))?.syncedAt;
-        check(await students.get('removed-before-retention'), 'Previous replica changed before checkpoint activation');
+        check((await students.get('removed-before-retention'))?.name === 'Expired copy',
+          'Previous replica changed before checkpoint activation');
+        if (response.ok) {
+          check((await response.clone().json()).protocolVersion === 2, 'Spring did not return a v2 checkpoint body');
+        }
       }
       requests.push(request);
       return response;
@@ -131,10 +135,11 @@ async function recoverAfterArchive() {
     check(engine.status === 'error', 'An unavailable checkpoint must fail the sync cycle');
     const failedCursor = await db._cursors.get(channel);
     const failedOutbox = await db._outbox.get(edit.id);
-    check(await students.count() === 1 && await students.get('removed-before-retention')
+    check(await students.count() === 1 && (await students.get('removed-before-retention'))?.name === 'Expired copy'
       && failedCursor.lastMutationId === oldCursor.lastMutationId
       && failedCursor.lastReceivedAt === oldCursor.lastReceivedAt, 'Failed recovery altered the previous replica or cursor');
-    check(failedOutbox?.syncedAt && failedOutbox.payload === edit.payload,
+    check(await db._outbox.count() === 1 && failedOutbox?.syncedAt
+      && failedOutbox.syncedAt === requests[2]?.receiptBeforeActivation && failedOutbox.payload === edit.payload,
       'Failed recovery lost the queued edit or its acknowledgement');
     await engine.sync();
     check(engine.status === 'idle', `Automatic retention recovery ended with status ${engine.status}`);
@@ -152,7 +157,8 @@ async function recoverAfterArchive() {
       'Recovery skipped the checkpoint compound cursor');
     const cursor = await db._cursors.get(channel);
     const history = await db._history.get(edit.id);
-    check(cursor.lastMutationId === edit.id && cursor.lastReceivedAt === checkpointRequest.receiptBeforeActivation
+    check(cursor.lastMutationId === edit.id && cursor.lastReceivedAt === failedOutbox.syncedAt
+      && cursor.lastReceivedAt === checkpointRequest.receiptBeforeActivation
       && history?.source === 'local' && history.receivedAt === cursor.lastReceivedAt && await db._outbox.count() === 0,
       'Recovery did not keep the original acknowledgement and drain the outbox');
     check(!(await students.get('removed-before-retention')) && (await students.get('student-tail'))?.name === 'Remote tail'
@@ -163,7 +169,8 @@ async function recoverAfterArchive() {
     const repeated = await db._cursors.get(channel);
     check(engine.status === 'idle' && repeated.lastMutationId === cursor.lastMutationId
       && repeated.lastReceivedAt === cursor.lastReceivedAt && requests.length === count + 1
-      && requests[count].pathname === '/sync/changes' && requests[count].status === 200,
+      && requests[count].pathname === '/sync/changes' && requests[count].status === 200
+      && requests[count].lastMutationId === cursor.lastMutationId && requests[count].lastReceivedAt === cursor.lastReceivedAt,
       'A repeat sync sent the edit or moved the cursor again');
     return { cursor, editId: edit.id, requests };
   } finally {
