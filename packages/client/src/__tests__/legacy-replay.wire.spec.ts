@@ -34,7 +34,7 @@ it('continues across HTTP pages after replaying legacy data', async () => {
     }
     const previous = url.searchParams.get('lastMutationId');
     seenCursors.push(previous);
-    const page = previous === 'legacy' ? valid : legacy;
+    const page = seenCursors.length === 1 ? legacy : valid;
     response.writeHead(200, { 'Content-Type': 'application/json' });
     response.end(JSON.stringify({
       channel,
