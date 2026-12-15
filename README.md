@@ -5,7 +5,7 @@
 [![CI](https://github.com/elroykanye/maayo/actions/workflows/ci.yml/badge.svg)](https://github.com/elroykanye/maayo/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Maayo is for applications that need to work without a network connection. Local writes go into an IndexedDB outbox immediately and sync to your server whenever connectivity returns. The server side is two HTTP endpoints — implement them on any backend, any database, any language.
+Maayo is for applications that need to work without a network connection. Local writes go into an IndexedDB outbox immediately and sync to your server whenever connectivity returns. The base protocol uses two HTTP endpoints. Servers that prune history can also offer checkpoints or snapshot packs for recovery.
 
 ## Packages
 
@@ -29,7 +29,7 @@ apply to local tables ←
 update cursor ←
 ```
 
-Writes are local-first — they appear in the UI instantly even offline. Push and pull run independently. A device can be offline for days, queue hundreds of writes, and sync cleanly when it reconnects.
+Writes are durable once the outbox write resolves. To show pending edits immediately, render them over the local replica as the Field Notes app does. On reconnect, the engine pushes queued writes, then pulls changes. Apps with log retention can configure checkpoint or snapshot pack recovery.
 
 ## Quick start
 
@@ -105,7 +105,8 @@ Any backend language works — see the [protocol spec](docs/protocol.md).
 | Backend | Support |
 |---------|---------|
 | Spring Boot | `@maayo/spring` (GitHub Packages) |
-| Node.js / Express / Fastify | Implement 2 endpoints — [protocol spec](docs/protocol.md) |
+| Express | [`@maayo/express`](packages/express/README.md) |
+| NestJS | [`@maayo/nest`](packages/nest/README.md) |
 | Python / FastAPI / Django | Implement 2 endpoints — [protocol spec](docs/protocol.md) |
 | Go, Rails, Laravel, any | Implement 2 endpoints — [protocol spec](docs/protocol.md) |
 
@@ -114,7 +115,8 @@ Any backend language works — see the [protocol spec](docs/protocol.md).
 - [Getting Started](docs/getting-started.md)
 - [Core Concepts](docs/concepts.md)
 - [Protocol Specification](docs/protocol.md)
-- [Architecture & Roadmap](docs/architecture.md)
+- [Architecture and integration](docs/architecture.md)
+- [Runnable Field Notes app](apps/offline-notes/README.md)
 
 ## License
 
