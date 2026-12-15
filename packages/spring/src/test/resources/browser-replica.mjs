@@ -63,7 +63,8 @@ async function installAndReplay() {
     const history = await db._history.get(edit.id);
     check(await db._outbox.count() === 0 && history?.receivedAt === finalCursor.lastReceivedAt,
       'Queued edit was not acknowledged at the committed cursor');
-    check(await students.count() === 3 && (await students.get('student-tail'))?.name === 'Remote tail'
+    check(await students.count() === 4 && (await students.get('student-tail'))?.name === 'Remote tail'
+      && (await students.get('student-offline'))?.name === 'Queued offline'
       && (await students.get('student-1'))?.name === 'Zoë' && (await students.get('student-2'))?.name === 'Ada',
       'Replay did not preserve the snapshot and materialize the remote tail');
     return { ok: true, snapshotCursor, finalCursor, editId: edit.id, pages, elapsedMs: performance.now() - started };
@@ -161,7 +162,10 @@ async function recoverAfterArchive() {
       && cursor.lastReceivedAt === checkpointRequest.receiptBeforeActivation
       && history?.source === 'local' && history.receivedAt === cursor.lastReceivedAt && await db._outbox.count() === 0,
       'Recovery did not keep the original acknowledgement and drain the outbox');
-    check(!(await students.get('removed-before-retention')) && (await students.get('student-tail'))?.name === 'Remote tail'
+    check(await students.count() === 5 && !(await students.get('removed-before-retention'))
+      && (await students.get('student-returning'))?.name === 'Edited during offline period'
+      && (await students.get('student-offline'))?.name === 'Queued offline'
+      && (await students.get('student-tail'))?.name === 'Remote tail'
       && (await students.get('student-1'))?.name === 'Zoë' && (await students.get('student-2'))?.name === 'Ada',
       'Recovered replica differs from the checkpoint plus retained tail');
     const count = requests.length;
