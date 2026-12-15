@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { brotliCompress, gzip } from 'node:zlib';
+import { brotliCompress, constants, gzip } from 'node:zlib';
 import { createHash } from 'node:crypto';
 import { promisify } from 'node:util';
 import type {
@@ -283,7 +283,7 @@ async function sendCompressedJson(
   const body = Buffer.from(JSON.stringify(value));
   const encoding = chooseEncoding(acceptEncoding);
   const encoded = encoding === 'br'
-    ? await brotliCompressAsync(body)
+    ? await brotliCompressAsync(body, { params: { [constants.BROTLI_PARAM_QUALITY]: 5 } })
     : encoding === 'gzip'
       ? await gzipAsync(body)
       : body;
