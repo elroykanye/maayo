@@ -18,7 +18,7 @@ Maayo is for applications that need to work without a network connection. Local 
 | [`@maayo/client`](./packages/client.md) | Core client: outbox, push/pull engine, ULID |
 | [`@maayo/angular`](./packages/angular.md) | Angular adapter: signals, DI wiring |
 | [`@maayo/react`](./packages/react.md) | React adapter: SyncProvider, hooks |
-| [`@maayo/spring`](./packages/spring.md) | Spring Boot server adapter |
+| [`dev.maayo:maayo-spring`](./packages/spring.md) | Spring Boot server adapter |
 | [`@maayo/express`](../packages/express/README.md) | Express server adapter |
 | [`@maayo/nest`](../packages/nest/README.md) | NestJS server adapter |
 
