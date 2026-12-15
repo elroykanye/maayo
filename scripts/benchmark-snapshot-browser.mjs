@@ -18,6 +18,8 @@ function setting(name, fallback, minimum = 1) {
 }
 
 const rows = setting('MAAYO_BROWSER_ROWS', 3000);
+const coldConcurrency = setting('MAAYO_BROWSER_COLD_CONCURRENCY', 1);
+if (coldConcurrency > 32) throw new Error('MAAYO_BROWSER_COLD_CONCURRENCY must be at most 32');
 const chunkRows = setting('MAAYO_BROWSER_CHUNK_ROWS', 250);
 const chunkEncoding = process.env.MAAYO_BROWSER_CHUNK_ENCODING ?? 'identity';
 const brotliQuality = 5;
@@ -85,7 +87,7 @@ const plans = quotaBytes ? [{ id: 'quota', mode: 'quota' }] : Array.from({ lengt
 ]).flat();
 const states = new Map(plans.map(item => [item.id, {
   ...item, requests: chunks.map(() => 0), chunkBodyBytes: 0, manifestBodyBytes: 0, warmBodyBytes: 0,
-  pushes: [], cursors: [],
+  pushes: [], cursors: [], inFlightChunks: 0, peakInFlightChunks: 0,
 }]));
 const staticFiles = new Map(await Promise.all([
   ['/exercise.js', './snapshot-browser-exercise.mjs'],
@@ -127,7 +129,9 @@ async function deliverChunk(response, state, index, cut) {
   const quantumMs = 25;
   const quantum = Math.max(1, Math.floor(kibPerSecond * 1024 * quantumMs / 1000));
   for (let offset = 0; offset < stop; offset += quantum) {
-    await pace(quantumMs);
+    // Competing responses share one bandwidth allowance for the sample.
+    state.bodyPace = (state.bodyPace ?? Promise.resolve()).then(() => pace(quantumMs));
+    await state.bodyPace;
     if (response.destroyed) return;
     const part = chunk.subarray(offset, Math.min(stop, offset + quantum));
     state.chunkBodyBytes += part.length;
@@ -156,7 +160,7 @@ const server = createServer(async (request, response) => {
       response.writeHead(200, { 'Content-Type': 'text/javascript' }).end(staticFiles.get(url.pathname));
     } else if (url.pathname === '/plan') {
       planRequested = true;
-      json(response, { plans, rows, identity, cursor, tailCursor, quotaNotes, stalledChunkTimeoutMs });
+      json(response, { plans, rows, identity, cursor, tailCursor, quotaNotes, stalledChunkTimeoutMs, coldConcurrency });
     } else if (quotaBytes && request.method === 'POST' && url.pathname === '/quota/limit') {
       json(response, await setQuota(quotaBytes));
     } else if (quotaBytes && request.method === 'POST' && url.pathname === '/quota/release') {
@@ -180,7 +184,13 @@ const server = createServer(async (request, response) => {
         const index = indexByDigest.get(routeParts.at(-1));
         if (index === undefined) return json(response, { error: 'Unknown chunk' }, 404);
         state.requests[index]++;
-        await deliverChunk(response, state, index, state.mode === 'resume' && index === 1 && state.requests[index] === 1);
+        state.inFlightChunks++;
+        state.peakInFlightChunks = Math.max(state.peakInFlightChunks, state.inFlightChunks);
+        try {
+          await deliverChunk(response, state, index, state.mode === 'resume' && index === 1 && state.requests[index] === 1);
+        } finally {
+          state.inFlightChunks--;
+        }
       } else if (route === 'sync/mutations' && request.method === 'POST') {
         const requestBody = await body(request);
         const ids = requestBody.mutations.map(({ id: mutationId }) => mutationId);
@@ -271,7 +281,7 @@ try {
   }
   console.log(JSON.stringify({
     profile: { browserVersion: report.browserVersion, userAgent: report.browser, platform: platform(), arch: arch(), cpu: cpus()[0]?.model,
-      threads: availableParallelism(), memoryBytes: totalmem(), node: process.version, rows, chunkRows, chunkEncoding, samples, latencyMs, kibPerSecond, concurrency: 1, timeoutMs, sandbox,
+      threads: availableParallelism(), memoryBytes: totalmem(), node: process.version, rows, chunkRows, chunkEncoding, samples, latencyMs, kibPerSecond, coldConcurrency, retryConcurrency: 1, timeoutMs, sandbox,
       ...(quotaBytes ? { quotaBytes } : {}),
       ...(stalledChunkTimeoutMs ? { stalledChunkTimeoutMs } : {}),
       ...(chunkEncoding === 'br' ? { brotliQuality } : {}) },

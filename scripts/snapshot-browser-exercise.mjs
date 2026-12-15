@@ -26,7 +26,7 @@ async function storageQuota(action) {
 }
 
 async function runSample(plan, config) {
-  const { identity, cursor, tailCursor, rows, quotaNotes, stalledChunkTimeoutMs } = config;
+  const { identity, cursor, tailCursor, rows, quotaNotes, stalledChunkTimeoutMs, coldConcurrency } = config;
   const hasQuota = plan.mode === 'quota';
   const needsRetry = plan.mode !== 'cold';
   const quotaBytes = hasQuota ? await storageQuota('limit') : null;
@@ -41,7 +41,7 @@ async function runSample(plan, config) {
     expectedProjectionKey: identity.projectionKey, expectedProjectionRevision: identity.projectionRevision,
     supportedSchemaVersion: identity.schemaVersion,
     requestTimeoutMs: stalledChunkTimeoutMs || undefined,
-    replaceEntityTypes: ['Student'], concurrency: 1, cache, onPhase: event => phases.push(event),
+    replaceEntityTypes: ['Student'], concurrency: plan.mode === 'cold' ? coldConcurrency : 1, cache, onPhase: event => phases.push(event),
   };
   let engine;
   try {
@@ -138,6 +138,7 @@ async function runSample(plan, config) {
       manifestBodyBytes: observed.manifestBodyBytes,
       warmBodyBytes: observed.warmBodyBytes,
       chunkRequests: observed.requests,
+      peakInFlightChunks: observed.peakInFlightChunks,
       storageBefore: before, storageAfter: after, phases,
     };
   } finally {

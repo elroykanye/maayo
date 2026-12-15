@@ -175,6 +175,7 @@ stays active and a new attempt can reuse verified chunks through the supplied ca
 | `MAAYO_CHROME_PATH` | `google-chrome` on PATH |
 | `MAAYO_BROWSER_ROWS` | `3000` |
 | `MAAYO_BROWSER_CHUNK_ROWS` | `250` |
+| `MAAYO_BROWSER_COLD_CONCURRENCY` | `1`. Maximum parallel chunk requests for cold installs, from 1 to 32 |
 | `MAAYO_BROWSER_CHUNK_ENCODING` | `identity`. Set to `gzip` or `br` to test real HTTP content decoding |
 | `MAAYO_BROWSER_SAMPLES` | `7` |
 | `MAAYO_BROWSER_LATENCY_MS` | `45` before each sync response |
@@ -198,8 +199,10 @@ Quota mode reports a single sample using Chromium's private DevTools pipe.
 
 The report includes individual timings, nearest-rank p50/p95/p99, response-body
 bytes written by the server, phase timings, and Chromium's origin storage and
-approximate JS heap estimates. The byte counts exclude HTTP headers. The chunks use one transfer at a time over loopback with a simulated
-response delay and bandwidth cap. The runner prepares encoded chunks before
+approximate JS heap estimates. The byte counts exclude HTTP headers. The benchmark uses loopback with a simulated response delay and one shared
+chunk-body bandwidth cap per sample. Parallel cold requests share the same cap.
+The report includes peak observed requests in flight. Interrupted and quota
+samples use one transfer at a time so their retry checks stay deterministic. The runner prepares encoded chunks before
 the browser download and reports the encoding time separately as
 `chunkEncodingMs`. `snapshotChunkBytes` compares one complete snapshot's
 uncompressed and encoded chunk bodies. To compare encodings, keep the row
