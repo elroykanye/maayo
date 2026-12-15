@@ -5,6 +5,7 @@ import { createServer } from 'node:http';
 import { arch, availableParallelism, cpus, platform, tmpdir, totalmem } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { brotliCompressSync, gzipSync } from 'node:zlib';
 import { buildSnapshotPack } from '../packages/protocol/dist/index.js';
 import { controlStorageQuota } from './snapshot-browser-quota.mjs';
 
@@ -18,6 +19,14 @@ function setting(name, fallback, minimum = 1) {
 
 const rows = setting('MAAYO_BROWSER_ROWS', 3000);
 const chunkRows = setting('MAAYO_BROWSER_CHUNK_ROWS', 250);
+const chunkEncoding = process.env.MAAYO_BROWSER_CHUNK_ENCODING ?? 'identity';
+const encoders = new Map([
+  ['identity', body => body],
+  ['gzip', body => gzipSync(body)],
+  ['br', body => brotliCompressSync(body)],
+]);
+const encode = encoders.get(chunkEncoding);
+if (!encode) throw new Error('MAAYO_BROWSER_CHUNK_ENCODING must be identity, gzip, or br');
 const quotaBytes = setting('MAAYO_BROWSER_QUOTA_BYTES', 0, 0);
 const quotaNotes = quotaBytes ? 'Snapshot storage pressure. '.repeat(32) : null;
 const samples = quotaBytes ? 1 : setting('MAAYO_BROWSER_SAMPLES', 7);
@@ -58,7 +67,17 @@ const pack = await buildSnapshotPack(identity, { rows: entities, mergeMetadata: 
   sign: () => 'benchmark-delivery',
 });
 const manifestBody = Buffer.from(JSON.stringify(pack.manifest));
-const chunks = pack.chunks.map(chunk => Buffer.from(JSON.stringify(chunk)));
+let identityBytes = 0;
+let encodingMs = 0;
+const chunks = pack.chunks.map(chunk => {
+  const original = Buffer.from(JSON.stringify(chunk));
+  identityBytes += original.byteLength;
+  const started = performance.now();
+  const body = encode(original);
+  encodingMs += performance.now() - started;
+  return body;
+});
+const wireBytes = chunks.reduce((total, body) => total + body.byteLength, 0);
 const indexByDigest = new Map(pack.chunks.map(({ digest }, index) => [digest, index]));
 const plans = quotaBytes ? [{ id: 'quota', mode: 'quota' }] : Array.from({ length: samples }, (_, index) => [
   { id: `cold-${index}`, mode: 'cold' },
@@ -100,6 +119,7 @@ async function deliverChunk(response, state, index, cut) {
   response.writeHead(200, {
     'Content-Type': 'application/json',
     'Content-Length': chunk.length,
+    ...(chunkEncoding !== 'identity' ? { 'Content-Encoding': chunkEncoding } : {}),
     'Cache-Control': 'no-store',
   });
   if (cut) response.flushHeaders();
@@ -232,10 +252,19 @@ try {
   if (quotaBytes ? report.samples.length !== 1 || !quota : cold.length !== samples || resumed.length !== samples) {
     throw new Error('Incomplete browser benchmark result');
   }
+  if (cold.some(({ chunkBodyBytes }) => chunkBodyBytes !== wireBytes)) {
+    throw new Error('Cold download byte count does not match the complete encoded snapshot');
+  }
+  const retryBytes = wireBytes + Math.floor(chunks[1].byteLength / 4);
+  if (resumed.some(({ chunkBodyBytes }) => chunkBodyBytes !== retryBytes)) {
+    throw new Error('Retry byte count does not match the complete snapshot plus the interrupted prefix');
+  }
   console.log(JSON.stringify({
     profile: { browserVersion, userAgent: report.browser, platform: platform(), arch: arch(), cpu: cpus()[0]?.model,
-      threads: availableParallelism(), memoryBytes: totalmem(), node: process.version, rows, chunkRows, samples, latencyMs, kibPerSecond, concurrency: 1, timeoutMs, sandbox,
+      threads: availableParallelism(), memoryBytes: totalmem(), node: process.version, rows, chunkRows, chunkEncoding, samples, latencyMs, kibPerSecond, concurrency: 1, timeoutMs, sandbox,
       ...(quotaBytes ? { quotaBytes } : {}), ...(stalledChunkTimeoutMs ? { stalledChunkTimeoutMs } : {}) },
+    snapshotChunkBytes: { identity: identityBytes, wire: wireBytes },
+    chunkEncodingMs: Number(encodingMs.toFixed(2)),
     milliseconds: quota ? {
       quotaFailure: quota.interruptedMs,
       retry: quota.installMs,
