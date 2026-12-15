@@ -152,6 +152,16 @@ export async function buildSnapshotPack(
   const protocolVersion = options.protocolVersion ?? SNAPSHOT_PACK_PROTOCOL_VERSION;
   const maxRows = normalizeChunkSize(options.maxRowsPerChunk);
   const chunks: SnapshotPackChunk[] = [];
+  const refs: SnapshotPackChunkReference[] = [];
+
+  async function appendChunk(rows: CheckpointMaterializedRow[], mergeMetadata: CheckpointMergeMetadata[]): Promise<void> {
+    const content = { rows, mergeMetadata };
+    const encoded = encodedChunk(content, protocolVersion);
+    const digest = await sha256HexBytes(encoded);
+    chunks.push({ digest, ...content });
+    refs.push({ digest, byteLength: encoded.byteLength, rowCount: rows.length, metadataCount: mergeMetadata.length });
+  }
+
   const metadataByKey = new Map(payload.mergeMetadata.map((item) => [entityKey(item), item]));
   for (let offset = 0; offset < payload.rows.length; offset += maxRows) {
     const rows = payload.rows.slice(offset, offset + maxRows);
@@ -161,24 +171,18 @@ export async function buildSnapshotPack(
       metadataByKey.delete(entityKey(row));
       return [item];
     });
-    chunks.push(await createChunk(rows, mergeMetadata, protocolVersion));
+    await appendChunk(rows, mergeMetadata);
   }
   const remainingMetadata = [...metadataByKey.values()];
   for (let offset = 0; offset < remainingMetadata.length; offset += maxRows) {
-    chunks.push(await createChunk([], remainingMetadata.slice(offset, offset + maxRows), protocolVersion));
+    await appendChunk([], remainingMetadata.slice(offset, offset + maxRows));
   }
-  if (chunks.length === 0) chunks.push(await createChunk([], [], protocolVersion));
+  if (chunks.length === 0) await appendChunk([], []);
 
   const createdAt = options.createdAt ?? new Date().toISOString();
   const expiresAt = options.expiresAt
     ?? new Date(Date.parse(createdAt) + (options.ttlMs ?? 5 * 60_000)).toISOString();
   if (!(Date.parse(expiresAt) > Date.parse(createdAt))) throw new Error('Snapshot pack expiry must follow creation');
-  const refs = await Promise.all(chunks.map(async (chunk) => ({
-    digest: chunk.digest,
-    byteLength: encodedChunk(chunk, protocolVersion).byteLength,
-    rowCount: chunk.rows.length,
-    metadataCount: chunk.mergeMetadata.length,
-  })));
   const core = {
     protocolVersion,
     identity,
@@ -315,16 +319,7 @@ export function isSnapshotPackManifest(value: unknown): value is SnapshotPackMan
     && /^[a-f0-9]{64}$/.test(value.generation);
 }
 
-async function createChunk(
-  rows: CheckpointMaterializedRow[],
-  mergeMetadata: CheckpointMergeMetadata[],
-  version: SnapshotPackVersion,
-): Promise<SnapshotPackChunk> {
-  const digest = await sha256Hex(canonicalJson({ rows, mergeMetadata }, version));
-  return { digest, rows, mergeMetadata };
-}
-
-function encodedChunk(chunk: SnapshotPackChunk, version: SnapshotPackVersion): Uint8Array {
+function encodedChunk(chunk: SnapshotPackPayload, version: SnapshotPackVersion): Uint8Array {
   return new TextEncoder().encode(canonicalJson({ rows: chunk.rows, mergeMetadata: chunk.mergeMetadata }, version));
 }
 

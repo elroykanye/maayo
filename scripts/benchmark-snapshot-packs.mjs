@@ -27,16 +27,16 @@ const row = (index) => ({
 
 const reports = [];
 for (const rows of sizes) {
+  const payload = { rows: Array.from({ length: rows }, (_, index) => row(index)), mergeMetadata: [] };
+  const buildStarted = performance.now();
+  // Keep delivery expiry outside the measured workload. A large
+  // fake-indexeddb installation can outlast the default pack TTL.
   const pack = await buildSnapshotPack({
     tenantId: 'benchmark-tenant', channel: 'org:benchmark', projectionKey: 'benchmark:user',
     projectionRevision: 'grants:1', schemaVersion: 'benchmark-v1',
     throughCursor: { lastMutationId: 'benchmark-through', lastReceivedAt: '2026-09-24T00:00:00.000Z' },
-  }, {
-    rows: Array.from({ length: rows }, (_, index) => row(index)), mergeMetadata: [],
-  // The five-sample 1M-row tier can take longer than one hour under
-  // fake-indexeddb. Keep delivery expiry outside the measured workload; expiry
-  // behavior is covered by focused protocol tests.
-  }, { maxRowsPerChunk: chunkRows, ttlMs: 24 * 60 * 60_000 });
+  }, payload, { maxRowsPerChunk: chunkRows, ttlMs: 24 * 60 * 60_000 });
+  const buildMs = Number((performance.now() - buildStarted).toFixed(2));
   const payloadBytes = Buffer.byteLength(JSON.stringify(pack));
   const wireObjects = [pack.manifest, ...pack.chunks].map((value) => Buffer.from(JSON.stringify(value)));
   const compression = compressionReport(wireObjects, payloadBytes);
@@ -90,6 +90,7 @@ for (const rows of sizes) {
   }));
   const report = {
     rows,
+    buildMs,
     samplesMs: samples.map((value) => Number(value.toFixed(2))),
     p50Ms: Number(percentile(samples, 0.50).toFixed(2)),
     p95Ms: Number(percentile(samples, 0.95).toFixed(2)),
