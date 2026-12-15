@@ -29,7 +29,7 @@ the configured replica tables and resets shared cursors so the other channels ca
 
 ## Snapshot packs
 
-Use `SnapshotPackService` with a `SnapshotPackSource` and `SnapshotPackStore`, or implement the narrow `SnapshotPackProvider` interface. `MemorySnapshotPackStore` is intended for one-process deployments; production stores can place immutable chunks in an object store/CDN while keeping manifests in a short-lived cache.
+Use `SnapshotPackService` with a `SnapshotPackSource` and `SnapshotPackStore`, or implement the narrow `SnapshotPackProvider` interface. `MemorySnapshotPackStore` is intended for one-process deployments. It removes expired entries on the next read or write and retains shared chunks until all packs that reference them have expired. Production stores can place immutable chunks in an object store/CDN while keeping manifests in a short-lived cache.
 
 The cache key includes tenant, channel, projection key/revision, schema version, and compound log cursor. Chunks are canonical JSON addressed by SHA-256. A manifest expires and may carry an opaque signed delivery token. Adapters authorize before resolving tenant/projection identity, and the provider validates the token again for every chunk.
 

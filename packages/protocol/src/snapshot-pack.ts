@@ -84,20 +84,46 @@ export interface SnapshotPackStore {
 }
 
 export class MemorySnapshotPackStore implements SnapshotPackStore {
-  private readonly manifests = new Map<string, SnapshotPackManifest>();
-  private readonly chunks = new Map<string, SnapshotPackChunk>();
+  private readonly manifests = new Map<string, { value: SnapshotPackManifest; expiresAt: number }>();
+  private readonly chunks = new Map<string, { value: SnapshotPackChunk; expiresAt: number }>();
+  private nextExpiry = Infinity;
 
   async getManifest(cacheKey: string): Promise<SnapshotPackManifest | undefined> {
-    return this.manifests.get(cacheKey);
+    this.pruneExpired(Date.now());
+    return this.manifests.get(cacheKey)?.value;
   }
 
   async getChunk(digest: string): Promise<SnapshotPackChunk | undefined> {
-    return this.chunks.get(digest);
+    this.pruneExpired(Date.now());
+    return this.chunks.get(digest)?.value;
   }
 
   async put(pack: BuiltSnapshotPack): Promise<void> {
-    this.manifests.set(pack.manifest.cacheKey, pack.manifest);
-    for (const chunk of pack.chunks) this.chunks.set(chunk.digest, chunk);
+    const now = Date.now();
+    this.pruneExpired(now);
+
+    const expiresAt = Date.parse(pack.manifest.expiresAt);
+    if (!Number.isFinite(expiresAt) || expiresAt <= now) return;
+
+    this.manifests.set(pack.manifest.cacheKey, { value: pack.manifest, expiresAt });
+    this.nextExpiry = Math.min(this.nextExpiry, expiresAt);
+    for (const chunk of pack.chunks) {
+      const cached = this.chunks.get(chunk.digest);
+      // An earlier delivery may still reference this chunk after the new pack expires.
+      this.chunks.set(chunk.digest, { value: chunk, expiresAt: Math.max(cached?.expiresAt ?? expiresAt, expiresAt) });
+    }
+  }
+
+  private pruneExpired(now: number): void {
+    if (now < this.nextExpiry) return;
+
+    this.nextExpiry = Infinity;
+    for (const entries of [this.manifests, this.chunks]) {
+      for (const [key, { expiresAt }] of entries) {
+        if (expiresAt <= now) entries.delete(key);
+        else this.nextExpiry = Math.min(this.nextExpiry, expiresAt);
+      }
+    }
   }
 }
 
