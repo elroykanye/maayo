@@ -27,6 +27,7 @@ dependencies {
     compileOnly("jakarta.servlet:jakarta.servlet-api:6.1.0")
 
     implementation(kotlin("reflect"))
+    implementation("io.github.erdtman:java-json-canonicalization:1.1")
     implementation("com.aayushatharva.brotli4j:brotli4j:1.23.0")
     runtimeOnly("com.aayushatharva.brotli4j:native-linux-x86_64:1.23.0")
     runtimeOnly("com.aayushatharva.brotli4j:native-linux-aarch64:1.23.0")

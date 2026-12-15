@@ -17,6 +17,22 @@ const identity: SnapshotPackIdentity = {
 };
 
 describe('snapshot packs', () => {
+  it('preserves version 1 digests for a rolling client upgrade', async () => {
+    const pack = await buildSnapshotPack(identity, {
+      rows: [{ entityType: 'Student', entityId: 's-1', payload: { zeta: 1, Zulu: 2 } }],
+      mergeMetadata: [],
+    }, {
+      protocolVersion: 1,
+      createdAt: '2026-09-24T00:00:00.000Z',
+      expiresAt: '2026-09-24T01:00:00.000Z',
+    });
+
+    expect(pack.manifest.protocolVersion).toBe(1);
+    expect(pack.chunks[0].digest).toBe('e64c141b108b90051ee6024699fc6b49a083180b1776403e17f6c74091a7b3a6');
+    await expect(verifySnapshotPack(pack.manifest, pack.chunks, new Date('2026-09-24T00:30:00.000Z')))
+      .resolves.toBeUndefined();
+  });
+
   it('builds immutable content-addressed chunks and verifies the complete manifest', async () => {
     const pack = await buildSnapshotPack(identity, {
       rows: Array.from({ length: 5 }, (_, index) => ({
