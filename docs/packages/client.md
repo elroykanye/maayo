@@ -52,6 +52,7 @@ await engine.resetCursors(['org:1']); // ...or just some channels
 | `softDelete` | `boolean` | `false` | Apply pulled DELETEs as gated `{ id, deletedAt }` tombstones instead of hard deletes |
 | `applyMutation` | `ApplyMutationHook` | none | Own the merge — called per pulled mutation instead of the built-in LWW apply |
 | `onApplied` | `(mutation, outcome) => void` | none | Observer fired once per pulled mutation with its merge outcome |
+| `checkpoint` | `CheckpointSyncConfig` | none | Bootstrap and recover from an expired replay cursor. Opt in to [snapshot pack recovery](../snapshot-packs.md#automatic-bootstrap-and-retention-recovery) with `checkpoint.snapshotPack`. |
 | `onAuthError` | `(status, phase) => void` | none | Fires on a 401/403 push or pull (the engine's fetch bypasses app HTTP interceptors) |
 
 ### `SyncStatus`

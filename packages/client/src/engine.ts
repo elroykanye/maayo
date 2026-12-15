@@ -28,6 +28,7 @@ import {
 import { POLICY_APPLY_OPTIONS, type PolicyApplyHook } from './policies';
 import { WorkingSetRegistry, type WorkingSetDescriptor } from './working-set';
 import { compareInstants } from './instant';
+import { installSnapshotPackFromHttp, type SnapshotPackHttpOptions } from './snapshot-pack';
 
 export type SyncPhase =
   | 'auth'
@@ -58,6 +59,11 @@ export interface CheckpointSyncConfig extends Omit<CheckpointInstallOptions, 'ex
   projectionKey: string | ((channel: string) => string | Promise<string>);
   /** Optional ETag reuse hook; return a known checkpoint validator for this channel/projection. */
   etag?: string | ((channel: string, projectionKey: string) => string | undefined | Promise<string | undefined>);
+  /** Prefer snapshot packs over the single-response checkpoint for initial sync and recovery. */
+  snapshotPack?: Pick<SnapshotPackHttpOptions, 'concurrency' | 'cache'> & {
+    /** Required for static channels. Working sets use their descriptor's tenant. */
+    tenantId?: string | ((channel: string) => string | Promise<string>);
+  };
   /** Abort the complete push + checkpoint + tail cycle after this budget. */
   hardBudgetMs?: number;
 }
@@ -140,6 +146,8 @@ interface PreparedTarget {
   generation: ReplicaGeneration;
   projectionKey?: string;
   projectionRevision?: string;
+  tenantId?: string;
+  schemaVersion?: string;
 }
 
 export class SyncEngine {
@@ -568,6 +576,41 @@ export class SyncEngine {
       return;
     }
 
+    if (config.snapshotPack) {
+      const start = performance.now();
+      this._emitTelemetry({ phase: 'checkpoint', channel, status: 'start' });
+      const configuredTenant = config.snapshotPack.tenantId;
+      const tenantId = prepared.tenantId
+        ?? (typeof configuredTenant === 'function' ? await configuredTenant(channel) : configuredTenant);
+      if (!tenantId?.trim()) throw new Error(`Snapshot pack tenant is required for channel ${channel}`);
+      signal.throwIfAborted();
+      const snapshotHeaders = Object.fromEntries(
+        Object.entries(headers).filter(([name]) => name.toLowerCase() !== 'if-none-match'),
+      );
+      const manifest = await installSnapshotPackFromHttp(this.db, {
+        ...config,
+        baseUrl: this.config.baseUrl,
+        tenantId,
+        supportedSchemaVersion: prepared.schemaVersion ?? config.supportedSchemaVersion,
+        expectedChannel: channel,
+        expectedProjectionKey: projectionKey,
+        expectedProjectionRevision: projectionRevision,
+        expectedGeneration: generation,
+        concurrency: config.snapshotPack.concurrency,
+        cache: config.snapshotPack.cache,
+        requestTimeoutMs: this.config.requestTimeoutMs,
+        headers: snapshotHeaders,
+        signal,
+      });
+      signal.throwIfAborted();
+      this._emitTelemetry({
+        phase: 'checkpoint', channel, status: 'end',
+        rows: manifest.chunks.reduce((total, chunk) => total + chunk.rowCount, 0),
+        elapsedMs: performance.now() - start,
+      });
+      return;
+    }
+
     const requiresBody = reason === 'required' || Boolean(cursor?.checkpointRequired);
     const url = new URL(`${this.config.baseUrl}/sync/checkpoint`);
     url.searchParams.set('channel', channel);
@@ -691,7 +734,11 @@ export class SyncEngine {
         || cursor?.checkpointProjectionRevision !== projectionRevision) return undefined;
       generation.replicaGeneration = cursor.replicaGeneration;
     }
-    return { cursor, generation, projectionKey, projectionRevision };
+    return {
+      cursor, generation, projectionKey, projectionRevision,
+      tenantId: descriptor?.tenantId,
+      schemaVersion: descriptor?.schemaVersion,
+    };
   }
 
   private async _checkpointProjectionKey(channel: string, config: CheckpointSyncConfig): Promise<string> {

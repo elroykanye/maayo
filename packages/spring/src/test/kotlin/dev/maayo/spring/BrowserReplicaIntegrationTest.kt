@@ -101,6 +101,8 @@ class BrowserReplicaIntegrationTest {
             assertEquals(expectedCursor.lastMutationId, report.path("snapshotCursor").path("lastMutationId").asText())
             assertEquals(expectedCursor.lastReceivedAt, report.path("snapshotCursor").path("lastReceivedAt").asText())
             val recovery = report.path("recovery")
+            val packRecovery = report.path("packRecovery")
+            assertEquals(recovery.path("cursor"), packRecovery.path("cursor"), "Both recovery paths must reach the same cursor")
             val retained = repository.findChanges(CHANNEL, null, null, 6)
             assertEquals(
                 retainedTail.map { it.id } + listOf(report.path("editId").asText(), recovery.path("editId").asText()),
