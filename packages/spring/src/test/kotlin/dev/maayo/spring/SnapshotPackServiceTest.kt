@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.node.ObjectNode
 import dev.maayo.spring.api.Cursor
+import dev.maayo.spring.api.SnapshotPackController
 import java.time.Clock
 import java.time.Instant
 import java.time.ZoneId
@@ -11,8 +12,13 @@ import java.time.ZoneOffset
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNotEquals
+import org.junit.jupiter.api.Assertions.assertNotSame
 import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Test
+import org.springframework.http.HttpHeaders
+import org.springframework.test.web.servlet.get
+import org.springframework.test.web.servlet.setup.MockMvcBuilders
 
 class SnapshotPackServiceTest {
     @Test
@@ -38,17 +44,20 @@ class SnapshotPackServiceTest {
         assertNotEquals(earlier.generation, later.generation)
         assertEquals(later.generation, sameGeneration.generation)
         assertEquals(digest, later.chunks.single().digest)
-        assertNotNull(service.chunk("tenant-a", "org:1", projection.projectionKey, digest, earlier.deliveryToken))
-        assertNotNull(service.chunk("tenant-a", "org:1", projection.projectionKey, digest, later.deliveryToken))
+        val sharedChunk = service.chunk("tenant-a", "org:1", projection.projectionKey, digest, earlier.deliveryToken)
+        assertNotNull(sharedChunk)
+        assertSame(sharedChunk, service.chunk("tenant-a", "org:1", projection.projectionKey, digest, later.deliveryToken))
 
         clock.now = clock.now.plusSeconds(6)
         assertNull(service.chunk("tenant-a", "org:1", projection.projectionKey, digest, earlier.deliveryToken))
-        assertNotNull(service.chunk("tenant-a", "org:1", projection.projectionKey, digest, later.deliveryToken))
+        assertSame(sharedChunk, service.chunk("tenant-a", "org:1", projection.projectionKey, digest, later.deliveryToken))
 
         clock.now = clock.now.plusSeconds(4)
         assertNull(service.chunk("tenant-a", "org:1", projection.projectionKey, digest, later.deliveryToken))
         val subsequent = service.manifest("tenant-a", "org:1", projection)
-        assertNotNull(service.chunk("tenant-a", "org:1", projection.projectionKey, digest, subsequent.deliveryToken))
+        val storedAgain = service.chunk("tenant-a", "org:1", projection.projectionKey, digest, subsequent.deliveryToken)
+        assertNotNull(storedAgain)
+        assertNotSame(sharedChunk, storedAgain)
     }
 
     @Test
@@ -127,6 +136,24 @@ class SnapshotPackServiceTest {
         assertEquals(reference.digest, chunk!!.digest)
         assertNull(service.chunk("tenant-b", "org:1", "member:42", reference.digest, manifest.deliveryToken))
         assertNull(service.chunk("tenant-a", "org:1", "member:42", reference.digest, "wrong-token"))
+
+        val controller = SnapshotPackController(
+            service, PermitAllChannelAuthorizer(),
+            CheckpointProjectionResolver { _, _, _ -> projection },
+            SnapshotTenantResolver { _, _ -> "tenant-a" },
+        )
+        val response = controller.chunk(reference.digest, "org:1", "default", manifest.deliveryToken, null)
+        assertSame(chunk, response.body)
+        assertEquals("W/\"${reference.digest}\"", response.headers.eTag)
+        val mvc = MockMvcBuilders.standaloneSetup(controller).build()
+        mvc.get("/sync/snapshot-packs/chunks/{digest}", reference.digest) {
+            param("channel", "org:1")
+            param("token", manifest.deliveryToken)
+            header(HttpHeaders.IF_NONE_MATCH, response.headers.eTag!!)
+        }.andExpect {
+            status { isNotModified() }
+            header { string(HttpHeaders.CACHE_CONTROL, "no-cache, private") }
+        }
     }
 
     private class MutableClock(var now: Instant) : Clock() {

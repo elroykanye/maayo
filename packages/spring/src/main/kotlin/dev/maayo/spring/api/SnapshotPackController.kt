@@ -14,7 +14,6 @@ import org.springframework.web.bind.annotation.RequestParam
 import org.springframework.web.bind.annotation.RestController
 import org.springframework.web.server.ResponseStatusException
 import java.security.Principal
-import java.time.Duration
 
 @RestController
 @RequestMapping("/sync/snapshot-packs")
@@ -59,7 +58,8 @@ class SnapshotPackController(
         )
             ?: throw ResponseStatusException(HttpStatus.NOT_FOUND, "snapshot chunk unavailable")
         return ResponseEntity.ok()
-            .cacheControl(CacheControl.maxAge(Duration.ofDays(365)).cachePrivate().immutable())
+            .cacheControl(CacheControl.noCache().cachePrivate())
+            .eTag("W/\"$digest\"")
             .header("X-Content-Type-Options", "nosniff")
             .body(chunk)
     }

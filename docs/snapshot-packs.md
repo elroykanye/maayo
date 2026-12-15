@@ -33,7 +33,7 @@ Use `SnapshotPackService` with a `SnapshotPackSource` and `SnapshotPackStore`, o
 
 The cache key includes tenant, channel, projection key/revision, schema version, and compound log cursor. Chunks are canonical JSON addressed by SHA-256. A manifest expires and may carry an opaque signed delivery token. Adapters authorize before resolving tenant/projection identity, and the provider validates the token again for every chunk.
 
-In Spring, a refreshed manifest can share unchanged chunks with an earlier, still-valid manifest. Each generation keeps its own delivery grant and expiry. Snapshot requests prune expired grants and release chunks once their final grant expires. The HTTP endpoint checks the current projection revision before delivering a chunk.
+In Spring, a refreshed manifest can share unchanged chunks with an earlier, still-valid manifest. Each generation keeps its own delivery grant and expiry. Snapshot requests prune expired grants and release chunks once their final grant expires. HTTP caches revalidate responses at the chunk endpoint, which checks the current projection revision and the delivery grant before returning the chunk or allowing cached bytes to be reused.
 
 Snapshot packs use their own protocol version. Version 2 hashes JSON encoded in UTF-8 with object keys sorted by UTF-16 code unit and numbers serialized in ECMAScript form. Spring and TypeScript use the same cache key, with each identity field URI-encoded and joined by `|`. Upgrade snapshot clients before enabling a version 2 producer. Upgraded clients read both versions. During the rollout, a TypeScript `SnapshotPackService` or `buildSnapshotPack` can emit version 1 with `protocolVersion: 1`. The `/sync/checkpoint` format has a separate version.
 
