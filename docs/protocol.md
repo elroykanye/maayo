@@ -178,7 +178,10 @@ Authorization: Bearer <token>
 - **Compound continuation**: continue strictly after `(since, lastMutationId)`. A first pull omits
   both fields. Incomplete or invalid cursors return `400`; Express/Nest stores that do not implement
   the compound cursor seam return `501` rather than silently skipping tied rows.
-- **Paginated**: if more rows exist beyond `limit`, set `hasMore: true`. The client will immediately re-pull.
+- **Paginated**: if more rows exist beyond `limit`, set `hasMore: true` and
+  return a complete cursor strictly after the request cursor. The client
+  rejects a continuing page whose cursor is missing, unchanged, or earlier
+  before applying its mutations. A terminal empty page may keep the same cursor.
 - **Authorise**: return `403` if the caller is not allowed to pull from `channel`.
 
 ---

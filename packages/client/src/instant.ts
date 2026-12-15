@@ -15,7 +15,7 @@ export function compareInstants(left: string, right: string): number {
   return left < right ? -1 : 1;
 }
 
-function parseInstant(value: string): { milliseconds: number; subMillisecondNanoseconds: number } | undefined {
+export function parseInstant(value: string): { milliseconds: number; subMillisecondNanoseconds: number } | undefined {
   const match = zonedInstant.exec(value);
   if (!match) return;
   const [, datePart, timePart, fraction = '', offset] = match;
