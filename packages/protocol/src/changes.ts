@@ -25,3 +25,16 @@ export interface ChangesQuery {
   /** Max mutations per response, default 500 */
   limit?: number;
 }
+
+/** Read the retained floor and the requested rows from one consistent view. */
+export interface RetainedReplayRequest {
+  channel: string;
+  /** Null for a first pull. Otherwise read strictly after this compound cursor. */
+  after: { lastReceivedAt: Date; lastMutationId: string } | null;
+  /** Maximum rows to read, including the adapter's lookahead row. */
+  limit: number;
+}
+
+export type RetainedReplay<T> =
+  | { kind: 'available'; rows: T[] }
+  | { kind: 'checkpoint-required'; retainedLogFloor: Cursor };

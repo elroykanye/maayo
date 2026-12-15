@@ -8,6 +8,7 @@ import {
   NotImplementedException,
   Query,
   Req,
+  Res,
 } from '@nestjs/common';
 import { CHECKPOINT_REQUIRED, type ChangesResponse, type Cursor } from '@maayo/protocol';
 import { MAAYO_OPTIONS } from './maayo.constants';
@@ -25,6 +26,7 @@ export class ChangesController {
     @Query('lastMutationId') lastMutationId?: string,
     @Query('limit') limitStr?: string,
     @Req() req: unknown = undefined,
+    @Res({ passthrough: true }) res?: { header(name: string, value: string): unknown },
   ): Promise<ChangesResponse> {
     const { store, authorizer, defaultLimit = 500 } = this.options;
 
@@ -39,20 +41,33 @@ export class ChangesController {
       throw new BadRequestException('since and lastMutationId must be provided together');
     }
 
+    const sinceDate = hasSince ? new Date(since) : null;
+    if (sinceDate && Number.isNaN(sinceDate.getTime())) {
+      throw new BadRequestException('since must be a valid ISO-8601 timestamp');
+    }
+    const after = sinceDate && hasLastMutationId ? { lastReceivedAt: sinceDate, lastMutationId } : null;
+
     let rows: SavedMutation[];
-    if (hasSince && hasLastMutationId) {
-      const sinceDate = new Date(since);
-      if (Number.isNaN(sinceDate.getTime())) {
-        throw new BadRequestException('since must be a valid ISO-8601 timestamp');
+    if (store.readRetainedChanges) {
+      const replay = await store.readRetainedChanges({ channel, after, limit: limit + 1 });
+      if (replay.kind === 'checkpoint-required') {
+        res?.header('Cache-Control', 'no-store');
+        throw new ConflictException({
+          code: CHECKPOINT_REQUIRED, channel,
+          retainedLogFloor: replay.retainedLogFloor, checkpointPath: '/sync/checkpoint',
+        });
       }
+      rows = replay.rows;
+    } else if (after) {
       if (store.isCursorRetained
-        && !(await store.isCursorRetained(channel, sinceDate, lastMutationId))) {
+        && !(await store.isCursorRetained(channel, after.lastReceivedAt, after.lastMutationId))) {
+        res?.header('Cache-Control', 'no-store');
         throw new ConflictException({ code: CHECKPOINT_REQUIRED, channel });
       }
       if (!store.findChangesByCursor) {
         throw new NotImplementedException('store does not support compound-cursor pagination');
       }
-      rows = await store.findChangesByCursor(channel, sinceDate, lastMutationId, limit + 1);
+      rows = await store.findChangesByCursor(channel, after.lastReceivedAt, after.lastMutationId, limit + 1);
     } else {
       rows = await store.findChanges(channel, null, limit + 1);
     }
