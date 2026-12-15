@@ -191,7 +191,10 @@ try {
   const args = ['--headless', '--no-first-run', '--disable-background-networking', '--disable-extensions',
     `--user-data-dir=${profile}`];
   if (!sandbox) args.push('--no-sandbox');
-  browser = spawn(chrome, [...args, `http://127.0.0.1:${server.address().port}`], { stdio: ['ignore', 'ignore', 'pipe'] });
+  browser = spawn(chrome, [...args, `http://127.0.0.1:${server.address().port}`], {
+    env: { ...process.env, TMPDIR: profile, TEMP: profile, TMP: profile },
+    stdio: ['ignore', 'ignore', 'pipe'],
+  });
   let browserErrors = '';
   browser.stderr.setEncoding('utf8');
   browser.stderr.on('data', chunk => { browserErrors = (browserErrors + chunk).slice(-2500); });
