@@ -1,5 +1,6 @@
 package dev.maayo.spring.api
 
+import com.fasterxml.jackson.databind.JsonNode
 import dev.maayo.spring.ChannelAuthorizer
 import dev.maayo.spring.MaayoRepository
 import dev.maayo.spring.PermitAllChannelAuthorizer
@@ -10,7 +11,6 @@ import org.springframework.web.bind.annotation.RequestMapping
 import org.springframework.web.bind.annotation.RestController
 import org.springframework.web.server.ResponseStatusException
 import java.security.Principal
-import java.time.Instant
 
 @RestController
 @RequestMapping("/sync")
@@ -18,23 +18,32 @@ class MutationController(
     private val repository: MaayoRepository,
     private val authorizer: ChannelAuthorizer,
 ) {
+    fun push(request: BatchMutationsRequest, principal: Principal?): BatchMutationsResponse =
+        push(MutationValidation.mapper.valueToTree<JsonNode>(request), principal)
+
     @PostMapping("/mutations")
     fun push(
-        @RequestBody request: BatchMutationsRequest,
+        @RequestBody request: JsonNode,
         principal: Principal?,
     ): BatchMutationsResponse {
+        val rows = MutationValidation.readBatch(request)
+            ?: throw ResponseStatusException(HttpStatus.BAD_REQUEST, "mutations must be an array of rows with string IDs")
         val accepted = mutableListOf<AcceptedMutation>()
         val rejected = mutableListOf<RejectedMutation>()
 
         val toSave = mutableListOf<Mutation>()
         val seenIds = mutableSetOf<String>()
 
-        for (mutation in request.mutations) {
-            if (!seenIds.add(mutation.id)) continue
-            when {
-                mutation.id.isBlank() ->
-                    rejected += RejectedMutation(mutation.id, "id is required")
+        for (row in rows) {
+            if (!seenIds.add(row.get("id").textValue())) continue
+            val invalid = MutationValidation.rejection(row)
+            if (invalid != null) {
+                rejected += invalid
+                continue
+            }
+            val mutation = MutationValidation.toMutation(row)
 
+            when {
                 mutation.authorIdentityId == SYSTEM_AUTHOR ->
                     rejected += RejectedMutation(
                         mutation.id,

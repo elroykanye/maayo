@@ -3,7 +3,6 @@ import { brotliCompress, gzip } from 'node:zlib';
 import { createHash } from 'node:crypto';
 import { promisify } from 'node:util';
 import type {
-  BatchMutationsRequest,
   AcceptedMutation,
   RejectedMutation,
   Cursor,
@@ -13,6 +12,8 @@ import {
   isCheckpointEnvelope,
   isSnapshotPackManifest,
   SYSTEM_AUTHOR,
+  readMutationBatch,
+  validateMutation,
 } from '@maayo/protocol';
 import type { MaayoRouterOptions, SavedMutation } from './interfaces';
 
@@ -21,19 +22,25 @@ export function maayoRouter(options: MaayoRouterOptions): Router {
   const router = Router();
 
   router.post('/mutations', async (req, res) => {
-    const body = req.body as BatchMutationsRequest;
+    const rows = readMutationBatch(req.body);
+    if (!rows) {
+      res.status(400).json({ error: 'mutations must be an array of rows with string IDs' });
+      return;
+    }
     const accepted: AcceptedMutation[] = [];
     const rejected: RejectedMutation[] = [];
     const toSave: SavedMutation['mutation'][] = [];
     const seenIds = new Set<string>();
 
-    for (const mutation of body.mutations) {
-      if (seenIds.has(mutation.id)) continue;
-      seenIds.add(mutation.id);
-      if (!mutation.id?.trim()) {
-        rejected.push({ id: mutation.id, reason: 'id is required' });
+    for (const row of rows) {
+      if (seenIds.has(row.id)) continue;
+      seenIds.add(row.id);
+      const result = validateMutation(row);
+      if ('rejected' in result) {
+        rejected.push(result.rejected);
         continue;
       }
+      const { mutation } = result;
       if (mutation.authorIdentityId === SYSTEM_AUTHOR) {
         rejected.push({
           id: mutation.id,

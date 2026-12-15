@@ -1,4 +1,9 @@
-import type { MutationOp, RejectedMutation } from '@maayo/protocol';
+import {
+  INVALID_MUTATION,
+  INVALID_MUTATION_PAYLOAD,
+  type MutationOp,
+  type RejectedMutation,
+} from '@maayo/protocol';
 import type { MaayoDatabase, OutboxRow } from './database';
 import { ulid, deviceId } from './ids';
 
@@ -119,7 +124,9 @@ export async function recordRejection(
   if (!row) return null;
 
   const attempts = (row.attempts ?? 0) + 1;
-  const permanent = rejection.code !== undefined && permanentCodes.includes(rejection.code);
+  const permanent = rejection.code !== undefined
+    && (rejection.code === INVALID_MUTATION || rejection.code === INVALID_MUTATION_PAYLOAD
+      || permanentCodes.includes(rejection.code));
   const quarantined = permanent || attempts >= maxAttempts;
   const changes: Partial<OutboxRow> = {
     attempts,
