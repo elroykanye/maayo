@@ -153,7 +153,8 @@ async function applyFoldedPage(
       for (const row of history) {
         if (row.channel && row.channel !== page.channel) continue;
         const state = states.get(entityKey(row.entityType, row.entityId));
-        if (state && (!state.historicalWinner || compareMutation(row, state.historicalWinner) > 0)) {
+        if (!state || (!state.row && row.source === 'local')) continue;
+        if (!state.historicalWinner || compareMutation(row, state.historicalWinner) > 0) {
           state.historicalWinner = row;
         }
       }
@@ -315,9 +316,8 @@ async function applyCustomPage(
     const key = entityKey(mutation.entityType, mutation.entityId);
     const stored = lwwWinners[key];
     let winner = stored ? fromStoredWinner(stored) : undefined;
-    const historicalWinner = winner ? undefined : await findHistoricalWinner(db, page.channel, mutation);
     const outcome = await options.applyMutation!(db, mutation, async () => {
-      const delegated = await applyDefaultOne(db, mutation, options.softDelete === true, winner, historicalWinner);
+      const delegated = await applyDefaultOne(db, page.channel, mutation, options.softDelete === true, winner);
       if (delegated === 'applied') winner = mutation;
       return delegated;
     });
@@ -357,14 +357,15 @@ function updatedCursor(
 
 async function applyDefaultOne(
   db: MaayoDatabase,
+  channel: string,
   mutation: Mutation,
   softDelete: boolean,
   winner: Pick<Mutation, 'clientTs' | 'deviceId' | 'id'> | undefined,
-  historicalWinner: Pick<Mutation, 'clientTs' | 'deviceId' | 'id'> | undefined,
 ): Promise<ApplyOutcome> {
   let table: Table<Record<string, unknown>, string>;
   try { table = db.table(mutation.entityType); } catch { return 'skipped'; }
   const existing = await table.get(mutation.entityId);
+  const historicalWinner = winner ? undefined : await findHistoricalWinner(db, channel, mutation, existing !== undefined);
   const knownWinner = winner ?? historicalWinner;
   if (mutation.op === 'DELETE' && !softDelete) {
     if (existing && losesToExisting(existing, mutation.clientTs, mutation, winner, historicalWinner)) return 'skipped';
@@ -389,6 +390,7 @@ async function findHistoricalWinner(
   db: MaayoDatabase,
   channel: string,
   mutation: Mutation,
+  hasMaterializedRow: boolean,
 ): Promise<Pick<Mutation, 'clientTs' | 'deviceId' | 'id'> | undefined> {
   let winner: Pick<Mutation, 'clientTs' | 'deviceId' | 'id'> | undefined;
   const history = await db._history
@@ -397,6 +399,7 @@ async function findHistoricalWinner(
     .toArray();
   for (const row of history) {
     if (row.channel && row.channel !== channel) continue;
+    if (!hasMaterializedRow && row.source === 'local') continue;
     if (!winner || compareMutation(row, winner) > 0) winner = row;
   }
   return winner;

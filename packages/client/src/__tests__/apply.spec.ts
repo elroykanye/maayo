@@ -114,6 +114,35 @@ describe('deterministic LWW tie-break', () => {
     expect((await db.table('student').get(echo.entityId)).name).toBe('Ada');
   });
 
+  it.each([false, true])('materializes an acknowledged create without an optimistic row (custom hook: %s)', async (custom) => {
+    const echo = makeMutation({ id: 'acknowledged-create' });
+    const receivedAt = '2026-09-02T00:00:00.000Z';
+    await db._history.put({ ...echo, receivedAt, source: 'local' });
+    expect(await db.table('student').get(echo.entityId)).toBeUndefined();
+
+    const opts: Partial<PullOptions> = custom ? { applyMutation: (_db, _mutation, apply) => apply() } : {};
+    await callPull([echo], opts);
+
+    expect((await db.table('student').get(echo.entityId))?.name).toBe('Ada');
+    expect(await db._history.get(echo.id)).toMatchObject({ receivedAt, source: 'local' });
+  });
+
+  it.each([false, true])('keeps a historical hard delete ahead of an older acknowledged create (custom hook: %s)', async (custom) => {
+    const echo = makeMutation({ id: 'older-create' });
+    const deleted = makeMutation({ id: 'hard-delete', op: 'DELETE', clientTs: '2026-02-01T00:00:00.000Z', payload: '{}' });
+    const receivedAt = '2026-09-02T00:00:00.000Z';
+    await db._history.bulkPut([
+      { ...echo, receivedAt, source: 'local' },
+      { ...deleted, receivedAt, source: 'remote' },
+    ]);
+
+    const opts: Partial<PullOptions> = custom ? { applyMutation: (_db, _mutation, apply) => apply() } : {};
+    const replay = await callPull([echo], opts);
+
+    expect(replay.result).toEqual({ applied: 0, skipped: 1 });
+    expect(await db.table('student').get(echo.entityId)).toBeUndefined();
+  });
+
   it('a row without history identity loses the tie to a real mutation', async () => {
     // Local row written outside the mutation flow (legacy/bootstrap) — same ts.
     await db.table('student').put({ id: 'stu-abc', name: 'Legacy', updatedAt: ts });
