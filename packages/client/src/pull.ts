@@ -1,7 +1,7 @@
 import type { ChangesResponse, Cursor, Mutation } from '@maayo/protocol';
 import { assertReplicaGeneration, type MaayoDatabase, type ReplicaGeneration } from './database';
 import { fetchWithTimeout } from './transport';
-import { compareInstants } from './instant';
+import { parseInstant } from './instant';
 import { applyMutationPage, type ApplyMutationPageOptions } from './bulk';
 
 /**
@@ -128,11 +128,17 @@ export async function pull(
 function advancesCursor(previous: Cursor | undefined, next: Cursor | undefined): boolean {
   const mutationId = next?.lastMutationId;
   const receivedAt = next?.lastReceivedAt;
-  if (typeof mutationId !== 'string' || !mutationId.trim()
-    || typeof receivedAt !== 'string' || !Number.isFinite(Date.parse(receivedAt))) return false;
+  const nextTime = typeof receivedAt === 'string' ? parseInstant(receivedAt) : undefined;
+  if (typeof mutationId !== 'string' || !mutationId.trim() || !nextTime) return false;
   if (!previous?.lastMutationId || !previous.lastReceivedAt) return true;
 
-  const timeOrder = compareInstants(receivedAt, previous.lastReceivedAt);
+  const previousTime = parseInstant(previous.lastReceivedAt);
+  // Older replicas may already hold a permissively parsed timestamp.
+  const previousMilliseconds = previousTime?.milliseconds ?? Date.parse(previous.lastReceivedAt);
+  if (!Number.isFinite(previousMilliseconds)) return true;
+
+  const timeOrder = nextTime.milliseconds - previousMilliseconds
+    || nextTime.subMillisecondNanoseconds - (previousTime?.subMillisecondNanoseconds ?? 0);
   return timeOrder > 0 || (timeOrder === 0 && mutationId > previous.lastMutationId);
 }
 

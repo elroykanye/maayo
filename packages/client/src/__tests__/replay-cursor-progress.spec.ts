@@ -37,6 +37,25 @@ describe('replay cursor progress', () => {
     }
   });
 
+  it.each([
+    [{ ...next, lastReceivedAt: '2026-12-01 00:00:00Z' }, undefined],
+    [{ ...previous, lastReceivedAt: '2026-12-01T00:00:00Z' },
+      { ...previous, lastReceivedAt: '2026-12-01 00:00:00Z' }],
+  ] as const)('rejects an invalid or non-advancing continuation with timestamps %j', async (cursor, stored) => {
+    const db = openDatabase(crypto.randomUUID(), { Student: 'id' });
+    vi.stubGlobal('fetch', vi.fn<typeof fetch>(async () => Response.json({
+      channel, mutations: [mutation], cursor, hasMore: true,
+    })));
+    try {
+      if (stored) await db._cursors.put({ channel, ...stored });
+      await expect(pull(db, request)).rejects.toThrow('Replay continuation cursor did not advance');
+      expect(await db._cursors.get(channel)).toEqual(stored ? { channel, ...stored } : undefined);
+      expect(await db.table('Student').count()).toBe(0);
+    } finally {
+      await db.delete();
+    }
+  });
+
   it('accepts an advancing tied ID and an unchanged terminal cursor', async () => {
     const db = openDatabase(crypto.randomUUID(), { Student: 'id' });
     vi.stubGlobal('fetch', vi.fn<typeof fetch>()
