@@ -116,6 +116,7 @@ stays active and a new attempt can reuse verified chunks through the supplied ca
 | `MAAYO_CHROME_PATH` | `google-chrome` on PATH |
 | `MAAYO_BROWSER_ROWS` | `3000` |
 | `MAAYO_BROWSER_CHUNK_ROWS` | `250` |
+| `MAAYO_BROWSER_CHUNK_ENCODING` | `identity`. Set to `gzip` or `br` to test real HTTP content decoding |
 | `MAAYO_BROWSER_SAMPLES` | `7` |
 | `MAAYO_BROWSER_LATENCY_MS` | `45` before each sync response |
 | `MAAYO_BROWSER_KIB_PER_SECOND` | `256` for chunk response bodies |
@@ -139,7 +140,11 @@ Quota mode reports a single sample using Chromium's private DevTools pipe.
 The report includes individual timings, nearest-rank p50/p95/p99, response-body
 bytes written by the server, phase timings, and Chromium's origin storage and
 approximate JS heap estimates. The byte counts exclude HTTP headers. The chunks use one transfer at a time over loopback with a simulated
-response delay and bandwidth cap. Compare reports with the same profile.
+response delay and bandwidth cap. The runner prepares encoded chunks before
+the browser download and reports the encoding time separately as
+`chunkEncodingMs`. `snapshotChunkBytes` compares one complete snapshot's
+uncompressed and encoded chunk bodies. To compare encodings, keep the row
+count, chunk size, sample count, delay, and bandwidth fixed.
 Containers without a usable Chromium sandbox can opt in to
 `MAAYO_CHROME_NO_SANDBOX=1` in an isolated test environment.
 
