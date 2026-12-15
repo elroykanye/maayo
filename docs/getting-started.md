@@ -117,6 +117,6 @@ Implement the [protocol spec](./protocol.md) directly — two endpoints, any lan
 
 1. `provideSync` starts `SyncEngine` on app init.
 2. Every 10 s: push queued outbox rows → pull deltas per channel.
-3. Pulled mutations apply to IndexedDB via LWW (`updatedAt` comparison).
+3. Pulled mutations apply to IndexedDB with the configured merge policy. The default uses `updatedAt` or `clientTs` and tracks winners for ties.
 4. `syncCollection` signals re-emit → components re-render.
 5. Offline: writes queue in outbox, pulls are skipped. On reconnect, the next cycle catches up automatically.

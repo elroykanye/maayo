@@ -15,7 +15,7 @@ Maayo is for applications that need to work without a network connection. Local 
 | [`@maayo/client`](https://www.npmjs.com/package/@maayo/client) | [![npm](https://img.shields.io/npm/v/@maayo/client?style=flat-square)](https://www.npmjs.com/package/@maayo/client) | [![downloads](https://img.shields.io/npm/dm/@maayo/client?style=flat-square)](https://www.npmjs.com/package/@maayo/client) | Core engine: outbox, push/pull, LWW |
 | [`@maayo/react`](https://www.npmjs.com/package/@maayo/react) | [![npm](https://img.shields.io/npm/v/@maayo/react?style=flat-square)](https://www.npmjs.com/package/@maayo/react) | [![downloads](https://img.shields.io/npm/dm/@maayo/react?style=flat-square)](https://www.npmjs.com/package/@maayo/react) | React / Next.js hooks |
 | [`@maayo/angular`](https://www.npmjs.com/package/@maayo/angular) | [![npm](https://img.shields.io/npm/v/@maayo/angular?style=flat-square)](https://www.npmjs.com/package/@maayo/angular) | [![downloads](https://img.shields.io/npm/dm/@maayo/angular?style=flat-square)](https://www.npmjs.com/package/@maayo/angular) | Angular signals + DI |
-| `@maayo/spring` | [![GitHub Packages](https://img.shields.io/badge/GitHub%20Packages-0.3.2-blue?style=flat-square)](https://github.com/elroykanye/maayo/packages) | — | Spring Boot autoconfiguration |
+| [`dev.maayo:maayo-spring`](docs/packages/spring.md) | [GitHub Packages](https://github.com/elroykanye/maayo/packages) | — | Spring Boot autoconfiguration |
 
 ## How it works
 
@@ -43,17 +43,25 @@ npm install @maayo/react @maayo/client dexie
 // layout.tsx — add 'use client' for Next.js App Router
 import { SyncProvider, useCollection } from '@maayo/react';
 
+type Student = { id: string; name: string };
+const syncConfig = {
+  baseUrl: 'https://api.example.com',
+  dbName: 'myapp-org-abc-user-42',
+  channels: ['org:abc'],
+  tables: { Student: 'id' },
+};
+
 function App() {
   return (
-    <SyncProvider config={{ baseUrl: 'https://api.example.com', dbName: 'myapp', channels: ['org:abc'] }}>
+    <SyncProvider config={syncConfig}>
       <StudentList />
     </SyncProvider>
   );
 }
 
 function StudentList() {
-  const students = useCollection('students');
-  return students.map(s => <div key={s.id}>{s.name}</div>);
+  const students = useCollection<Student>('Student');
+  return students.map(student => <div key={student.id}>{student.name}</div>);
 }
 ```
 
@@ -68,29 +76,28 @@ npm install @maayo/angular @maayo/client dexie
 import { provideSync } from '@maayo/angular';
 
 export const appConfig = {
-  providers: [provideSync({ baseUrl: 'https://api.example.com', dbName: 'myapp', channels: ['org:abc'] })]
+  providers: [
+    provideSync({
+      baseUrl: 'https://api.example.com',
+      dbName: 'myapp-org-abc-user-42',
+      channels: ['org:abc'],
+      tables: { Student: 'id' },
+    }),
+  ],
 };
 ```
 
 ```ts
 // component
-students = syncCollection('students');
+students = syncCollection<Student>('Student');
 status = injectSyncStatus();
 ```
 
 ### Spring Boot server
 
-```kotlin
-// build.gradle.kts
-repositories {
-    maven { url = uri("https://maven.pkg.github.com/elroykanye/maayo") }
-}
-dependencies {
-    implementation("dev.maayo:maayo-spring:0.3.2")
-}
-```
+Add `dev.maayo:maayo-spring` and configure storage and authorization for your application. [Spring adapter setup](docs/packages/spring.md)
 
-Any backend language works — see the [protocol spec](docs/protocol.md).
+The same browser client works with other server platforms that implement the wire contract. [Protocol specification](docs/protocol.md)
 
 ## Framework support
 
@@ -104,7 +111,7 @@ Any backend language works — see the [protocol spec](docs/protocol.md).
 
 | Backend | Support |
 |---------|---------|
-| Spring Boot | `@maayo/spring` (GitHub Packages) |
+| Spring Boot | [`dev.maayo:maayo-spring`](docs/packages/spring.md) |
 | Express | [`@maayo/express`](packages/express/README.md) |
 | NestJS | [`@maayo/nest`](packages/nest/README.md) |
 | Python / FastAPI / Django | Implement 2 endpoints — [protocol spec](docs/protocol.md) |
