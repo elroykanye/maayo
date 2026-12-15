@@ -146,16 +146,32 @@ async function runSample(plan, config) {
   }
 }
 
+async function runningBrowserVersion() {
+  const hints = navigator.userAgentData;
+  if (!hints) return null;
+  let timer;
+  try {
+    const details = await Promise.race([
+      hints.getHighEntropyValues(['fullVersionList']),
+      new Promise(resolve => { timer = setTimeout(resolve, 1000); }),
+    ]);
+    const brands = details?.fullVersionList ?? [];
+    const version = brands.find(({ brand }) => brand === 'Google Chrome')
+      ?? brands.find(({ brand }) => brand === 'Chromium');
+    return version ? `${version.brand} ${version.version}` : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 let result;
 try {
   const config = await fetch('/plan').then(response => response.json());
   const samples = [];
   for (const plan of config.plans) samples.push(await runSample(plan, config));
-  const agentDetails = await navigator.userAgentData?.getHighEntropyValues(['fullVersionList']).catch(() => undefined);
-  const brands = agentDetails?.fullVersionList ?? [];
-  const version = brands.find(({ brand }) => brand === 'Google Chrome')
-    ?? brands.find(({ brand }) => brand === 'Chromium');
-  result = { ok: true, browser: navigator.userAgent, browserVersion: version ? `${version.brand} ${version.version}` : null, samples };
+  result = { ok: true, browser: navigator.userAgent, browserVersion: await runningBrowserVersion(), samples };
 } catch (error) {
   result = { ok: false, error: error.stack ?? String(error) };
 }

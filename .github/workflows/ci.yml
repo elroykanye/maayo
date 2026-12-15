@@ -31,7 +31,7 @@ jobs:
           MAAYO_BROWSER_CHUNK_ENCODING: gzip
           MAAYO_BROWSER_SAMPLES: '1'
           MAAYO_BROWSER_STALLED_CHUNK_TIMEOUT_MS: '1000'
-          MAAYO_BROWSER_TIMEOUT_MS: '15000'
+          MAAYO_BROWSER_TIMEOUT_MS: '45000'
       - name: Exercise the Field Notes app in Chromium
         run: pnpm --filter @maayo/offline-notes test:browser
         env:

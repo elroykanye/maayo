@@ -144,14 +144,18 @@ async function deliverChunk(response, state, index, cut) {
 
 const result = Promise.withResolvers();
 let setQuota;
+let pageRequested = false;
+let planRequested = false;
 const server = createServer(async (request, response) => {
   try {
     const url = new URL(request.url, 'http://localhost');
     if (url.pathname === '/') {
+      pageRequested = true;
       response.writeHead(200, { 'Content-Type': 'text/html' }).end(html);
     } else if (staticFiles.has(url.pathname)) {
       response.writeHead(200, { 'Content-Type': 'text/javascript' }).end(staticFiles.get(url.pathname));
     } else if (url.pathname === '/plan') {
+      planRequested = true;
       json(response, { plans, rows, identity, cursor, tailCursor, quotaNotes, stalledChunkTimeoutMs });
     } else if (quotaBytes && request.method === 'POST' && url.pathname === '/quota/limit') {
       json(response, await setQuota(quotaBytes));
@@ -220,7 +224,14 @@ try {
   await once(server, 'listening');
   process.once('SIGINT', interrupt);
   process.once('SIGTERM', interrupt);
-  timer = setTimeout(() => result.reject(new Error(`Browser benchmark timed out after ${timeoutMs} ms`)), timeoutMs);
+  let browserErrors = '';
+  timer = setTimeout(() => {
+    const chunkRequests = [...states.values()].reduce((total, state) =>
+      total + state.requests.reduce((count, requests) => count + requests, 0), 0);
+    result.reject(new Error(
+      `Browser benchmark timed out after ${timeoutMs} ms (page requested: ${pageRequested}, plan requested: ${planRequested}, chunk requests: ${chunkRequests}): ${browserErrors}`,
+    ));
+  }, timeoutMs);
   const args = ['--headless', '--no-first-run', '--disable-background-networking', '--disable-extensions',
     `--user-data-dir=${profile}`];
   if (!sandbox) args.push('--no-sandbox');
@@ -231,7 +242,6 @@ try {
     stdio: quotaBytes ? ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'] : ['ignore', 'ignore', 'pipe'],
   });
   if (quotaBytes) setQuota = controlStorageQuota(browser, origin);
-  let browserErrors = '';
   browser.stderr.setEncoding('utf8');
   browser.stderr.on('data', chunk => { browserErrors = (browserErrors + chunk).slice(-2500); });
   exited = new Promise(resolve => {
