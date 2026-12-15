@@ -40,7 +40,8 @@ npm install @maayo/react @maayo/client dexie
 ```
 
 ```tsx
-// layout.tsx — add 'use client' for Next.js App Router
+'use client';
+
 import { SyncProvider, useCollection } from '@maayo/react';
 
 type Student = { id: string; name: string };
@@ -51,7 +52,7 @@ const syncConfig = {
   tables: { Student: 'id' },
 };
 
-function App() {
+export default function App() {
   return (
     <SyncProvider config={syncConfig}>
       <StudentList />
@@ -73,9 +74,10 @@ npm install @maayo/angular @maayo/client dexie
 
 ```ts
 // app.config.ts
+import type { ApplicationConfig } from '@angular/core';
 import { provideSync } from '@maayo/angular';
 
-export const appConfig = {
+export const appConfig: ApplicationConfig = {
   providers: [
     provideSync({
       baseUrl: 'https://api.example.com',
@@ -88,9 +90,19 @@ export const appConfig = {
 ```
 
 ```ts
-// component
-students = syncCollection<Student>('Student');
-status = injectSyncStatus();
+import { Component } from '@angular/core';
+import { injectSyncStatus, syncCollection } from '@maayo/angular';
+
+type Student = { id: string; name: string };
+
+@Component({
+  selector: 'app-student-list',
+  template: '@for (student of students(); track student.id) { <p>{{ student.name }}</p> }',
+})
+export class StudentListComponent {
+  readonly students = syncCollection<Student>('Student');
+  readonly status = injectSyncStatus();
+}
 ```
 
 ### Spring Boot server
