@@ -2,6 +2,9 @@
 
 Maayo solves one problem: your app needs to work offline and sync data when the network comes back. Writes land in a local IndexedDB outbox immediately; the sync engine drains that outbox to the server in the background. Reads come from the local database, kept fresh by pulling server deltas.
 
+[Run the Field Notes reference app](../apps/offline-notes/README.md) to see IndexedDB,
+Express, and SQLite work together through offline edits, reconnect, and an access change.
+
 ## What you need
 
 **Client**: `@maayo/client` + `@maayo/angular` (or your framework adapter)  
@@ -65,13 +68,14 @@ export class StudentsComponent {
 
 ```typescript
 const engine = inject(SYNC_ENGINE);
+const studentId = crypto.randomUUID();
 
 await enqueue(engine.db, {
   channel: 'org:abc/school:xyz',
-  entityType: 'Student',
-  entityId: crypto.randomUUID(),
+  entityType: 'student',
+  entityId: studentId,
   op: 'CREATE',
-  payload: { id: '...', name: 'Ada Lovelace', updatedAt: new Date().toISOString() },
+  payload: { id: studentId, name: 'Ada Lovelace', updatedAt: new Date().toISOString() },
   authorIdentityId: currentUserId,
 });
 // Queued locally. Synced to server on the next push cycle (within 10 s by default).
