@@ -85,7 +85,7 @@ Endpoints are `GET /sync/snapshot-packs/manifest?channel=...` and `GET /sync/sna
 - Preserve the previous generation on missing, expired, corrupt, aborted, or unauthorized transfers.
 - Keep outbound mutations in `_outbox`; generation activation and eviction do not include that table.
 
-Run `pnpm benchmark:snapshot-packs`. Set `MAAYO_SNAPSHOT_SIZES`, `MAAYO_SNAPSHOT_SAMPLES`, and `MAAYO_SNAPSHOT_CHUNK_ROWS` for bounded evidence runs. The report includes every sample, p50/p95/p99, per-phase timings, raw and compressed payload sizes, runtime/storage/network descriptors, and correctness/integrity/outbox checks. Run large tiers separately so each completed result is preserved.
+Run `pnpm benchmark:snapshot-packs`. Set `MAAYO_SNAPSHOT_SIZES`, `MAAYO_SNAPSHOT_SAMPLES`, and `MAAYO_SNAPSHOT_CHUNK_ROWS` for bounded evidence runs. Each tier reports pack generation as `buildMs` and installation with per-sample timings, p50/p95/p99, and phase timings. It also reports raw and compressed payload sizes, runtime, storage, network settings, and correctness checks. Run large tiers separately so each completed result is preserved.
 
 ## Browser recovery benchmark
 

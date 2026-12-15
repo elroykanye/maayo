@@ -1,6 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   buildSnapshotPack,
+  canonicalJson,
   isSnapshotPackManifest,
   snapshotPackCacheKey,
   verifySnapshotPack,
@@ -50,6 +51,35 @@ describe('snapshot packs', () => {
     expect(isSnapshotPackManifest(pack.manifest)).toBe(true);
     await expect(verifySnapshotPack(pack.manifest, pack.chunks, new Date('2026-09-24T00:30:00.000Z')))
       .resolves.toBeUndefined();
+  });
+
+  it.each([1, 2] as const)('encodes each version %i chunk once for both the digest and byte length', async (protocolVersion) => {
+    const options = {
+      protocolVersion, maxRowsPerChunk: 1,
+      createdAt: '2026-09-24T00:00:00.000Z', expiresAt: '2026-09-24T01:00:00.000Z',
+    };
+    const encoder = new TextEncoder();
+    const encodeExpected = encoder.encode.bind(encoder);
+    const encode = vi.spyOn(TextEncoder.prototype, 'encode');
+    try {
+      const pack = await buildSnapshotPack(identity, {
+        rows: [{ entityType: 'Student', entityId: 's-1', payload: { name: 'Été 一' } }],
+        mergeMetadata: [{ entityType: 'Student', entityId: 's-2', value: { removed: true } }],
+      }, options);
+      const empty = await buildSnapshotPack(identity, { rows: [], mergeMetadata: [] }, options);
+
+      expect(pack.manifest.chunks.map(({ rowCount, metadataCount }) => [rowCount, metadataCount])).toEqual([[1, 0], [0, 1]]);
+      expect(empty.manifest.chunks).toHaveLength(1);
+      for (const built of [pack, empty]) {
+        for (const [index, { rows, mergeMetadata }] of built.chunks.entries()) {
+          const canonical = canonicalJson({ rows, mergeMetadata }, protocolVersion);
+          expect(encode.mock.calls.filter(([input]) => input === canonical)).toHaveLength(1);
+          expect(built.manifest.chunks[index].byteLength).toBe(encodeExpected(canonical).byteLength);
+        }
+      }
+    } finally {
+      encode.mockRestore();
+    }
   });
 
   it('binds cache identity to tenant and authorized projection', () => {
