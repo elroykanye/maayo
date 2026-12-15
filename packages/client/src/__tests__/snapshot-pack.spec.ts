@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import 'fake-indexeddb/auto';
-import { buildSnapshotPack } from '@maayo/protocol';
+import { buildSnapshotPack, type BuiltSnapshotPack } from '@maayo/protocol';
+import springPack from '../../../spring/src/test/resources/snapshot-pack-v2.json';
 import { enqueue, installSnapshotPack, MemorySnapshotChunkCache, openDatabase } from '../index';
 
 const clock = new Date('2026-09-24T00:30:00.000Z');
@@ -23,6 +24,24 @@ async function pack() {
 }
 
 describe('snapshot-pack activation', () => {
+  it('installs the version 2 pack shared with the Spring producer', async () => {
+    const { manifest, chunks } = springPack as BuiltSnapshotPack;
+    const db = openDatabase(crypto.randomUUID(), { Student: 'id' });
+    try {
+      await installSnapshotPack(db, manifest, async (_reference, index) => chunks[index], {
+        expectedChannel: 'org:1', expectedProjectionKey: 'teacher:42',
+        expectedProjectionRevision: 'grants:7', supportedSchemaVersion: '3',
+        replaceEntityTypes: ['Student'], now: new Date('2026-09-24T00:01:00Z'),
+      });
+      expect(await db.table('Student').get('s-1')).toMatchObject({
+        name: 'Élodie', grades: { final: 80, Quiz: 0.000001, essay: [72, 0.0000001] },
+      });
+      expect(await db._cursors.get('org:1')).toMatchObject({ lastMutationId: 'm-9' });
+    } finally {
+      await db.delete();
+    }
+  });
+
   it('fetches concurrently, caches chunks, and atomically activates without touching outbox', async () => {
     const db = openDatabase(`snapshot-pack-${Math.random()}`, { Student: 'id' });
     await db.table('Student').put({ id: 'old' });

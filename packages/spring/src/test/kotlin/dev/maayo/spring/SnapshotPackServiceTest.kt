@@ -1,13 +1,61 @@
 package dev.maayo.spring
 
 import com.fasterxml.jackson.databind.ObjectMapper
+import com.fasterxml.jackson.databind.JsonNode
+import com.fasterxml.jackson.databind.node.ObjectNode
 import dev.maayo.spring.api.Cursor
+import java.time.Clock
+import java.time.Instant
+import java.time.ZoneOffset
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Test
 
 class SnapshotPackServiceTest {
+    @Test
+    fun `emits the version 2 pack installed by the TypeScript client`() {
+        val mapper = ObjectMapper().findAndRegisterModules()
+        val fixture = javaClass.getResourceAsStream("/snapshot-pack-v2.json")!!.use { mapper.readTree(it) }
+        val provider = object : CheckpointProvider {
+            override fun createCheckpoint(request: CheckpointRequest) = CheckpointSnapshot(
+                schemaVersion = "3",
+                throughCursor = Cursor("m-9", "2026-09-24T00:00:00Z"),
+                rows = listOf(
+                    CheckpointRow(
+                        entityType = "Student",
+                        entityId = "s-1",
+                        payload = """{"name":"Élodie","grades":{"final":80.0,"Quiz":1e-6,"essay":[72,1e-7]}}""",
+                        mergeMetadata = mapOf("strategy" to "LWW"),
+                    ),
+                ),
+            )
+        }
+        val clock = Clock.fixed(Instant.parse("2026-09-24T00:00:00Z"), ZoneOffset.UTC)
+        val service = SnapshotPackService(
+            provider, mapper, "0123456789abcdef0123456789abcdef", 1, 300, clock,
+        )
+        val tenant = "école / !*'()~"
+        val projection = CheckpointProjection("default", "teacher:42", "grants:7")
+        val manifest = service.manifest(tenant, "org:1", projection)
+        val chunk = service.chunk(
+            tenant, "org:1", projection.projectionKey, manifest.chunks.single().digest, manifest.deliveryToken,
+        )
+        val manifestJson = mapper.valueToTree<ObjectNode>(manifest)
+        manifestJson.remove("deliveryToken")
+
+        assertEquals(fixture["manifest"], manifestJson)
+        assertNotNull(chunk)
+        val expectedChunk = fixture["chunks"][0]
+        assertEquals(expectedChunk["digest"].asText(), chunk!!.digest)
+        assertEquals(expectedChunk["mergeMetadata"], mapper.valueToTree<JsonNode>(chunk.mergeMetadata))
+        val payload = chunk.rows.single().payload
+        assertEquals("Élodie", payload["name"].asText())
+        assertEquals(80.0, payload["grades"]["final"].asDouble())
+        assertEquals(0.000001, payload["grades"]["Quiz"].asDouble())
+        assertEquals(0.0000001, payload["grades"]["essay"][1].asDouble())
+    }
+
     @Test
     fun `delivery token and identity isolate immutable chunks`() {
         val provider = object : CheckpointProvider {

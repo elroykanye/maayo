@@ -1,0 +1,65 @@
+{
+  "manifest": {
+    "protocolVersion": 2,
+    "identity": {
+      "tenantId": "école / !*'()~",
+      "channel": "org:1",
+      "projectionKey": "teacher:42",
+      "projectionRevision": "grants:7",
+      "schemaVersion": "3",
+      "throughCursor": {
+        "lastMutationId": "m-9",
+        "lastReceivedAt": "2026-09-24T00:00:00Z"
+      }
+    },
+    "cacheKey": "%C3%A9cole%20%2F%20!*'()~|org%3A1|teacher%3A42|grants%3A7|3|2026-09-24T00%3A00%3A00Z|m-9",
+    "createdAt": "2026-09-24T00:00:00Z",
+    "expiresAt": "2026-09-24T00:05:00Z",
+    "chunks": [
+      {
+        "digest": "2b3eef41fe0169768962ac672472a98e9885ed48311ebaf067c497a2dd951687",
+        "byteLength": 259,
+        "rowCount": 1,
+        "metadataCount": 1
+      }
+    ],
+    "generation": "d7d97aec365ff36d9f7a33e35cd31b429b39786aa3972685f377d599253f04a9",
+    "integrity": {
+      "algorithm": "sha-256",
+      "manifestDigest": "d7d97aec365ff36d9f7a33e35cd31b429b39786aa3972685f377d599253f04a9"
+    }
+  },
+  "chunks": [
+    {
+      "digest": "2b3eef41fe0169768962ac672472a98e9885ed48311ebaf067c497a2dd951687",
+      "rows": [
+        {
+          "entityType": "Student",
+          "entityId": "s-1",
+          "payload": {
+            "name": "Élodie",
+            "grades": {
+              "final": 80,
+              "Quiz": 0.000001,
+              "essay": [
+                72,
+                1e-7
+              ]
+            }
+          },
+          "tombstone": false,
+          "deletedAt": null
+        }
+      ],
+      "mergeMetadata": [
+        {
+          "entityType": "Student",
+          "entityId": "s-1",
+          "value": {
+            "strategy": "LWW"
+          }
+        }
+      ]
+    }
+  ]
+}
