@@ -9,6 +9,11 @@ async function storageAndHeap() {
   return { originStorageBytes: estimate.usage ?? null, approximateHeapBytes: performance.memory?.usedJSHeapSize ?? null };
 }
 
+function sameRecord(actual, expected) {
+  return actual != null && Object.keys(actual).length === Object.keys(expected).length
+    && Object.entries(expected).every(([key, value]) => JSON.stringify(actual[key]) === JSON.stringify(value));
+}
+
 async function stats(baseUrl) {
   return fetch(`${baseUrl}/stats`).then(response => response.json());
 }
@@ -37,7 +42,10 @@ async function runSample(plan, config) {
     let interruptedMs = null;
     if (plan.interrupt) {
       await db.table('Student').put({ id: 'prior', name: 'Existing replica' });
-      await db._cursors.put({ channel: identity.channel, lastMutationId: 'prior-head', lastReceivedAt: '2026-08-31T00:00:00Z' });
+      const previousCursor = {
+        channel: identity.channel, lastMutationId: 'prior-head', lastReceivedAt: '2026-08-31T00:00:00Z',
+      };
+      await db._cursors.put(previousCursor);
       const started = performance.now();
       let interrupted = false;
       try {
@@ -51,8 +59,8 @@ async function runSample(plan, config) {
         && afterDrop.requests.slice(2).every(value => value === 0),
       `The expected chunk interruption did not occur: ${JSON.stringify(afterDrop.requests)}`);
       check(await db.table('Student').count() === 1 && await db.table('Student').get('prior'), 'Interruption changed the previous replica');
-      check((await db._cursors.get(identity.channel)).lastMutationId === 'prior-head', 'Interruption advanced the cursor');
-      check((await db._outbox.get(edit.id))?.payload === edit.payload, 'Interruption changed the outbox');
+      check(sameRecord(await db._cursors.get(identity.channel), previousCursor), 'Interruption advanced the cursor');
+      check(sameRecord(await db._outbox.get(edit.id), edit), 'Interruption changed the outbox');
     }
 
     const started = performance.now();
@@ -64,8 +72,10 @@ async function runSample(plan, config) {
       return Number.isInteger(index) && index >= 0 && index < rows && row.id === `student-${index}`
         && row.name === `Student ${index}` && row.grade === index % 100;
     }), 'Stored rows do not match the snapshot');
-    check((await db._cursors.get(identity.channel)).lastMutationId === cursor.lastMutationId, 'Snapshot cursor is missing');
-    check((await db._outbox.get(edit.id))?.payload === edit.payload, 'Snapshot activation changed the outbox');
+    const activatedCursor = await db._cursors.get(identity.channel);
+    check(activatedCursor.lastMutationId === cursor.lastMutationId
+      && activatedCursor.lastReceivedAt === cursor.lastReceivedAt, 'Snapshot cursor is missing');
+    check(sameRecord(await db._outbox.get(edit.id), edit), 'Snapshot activation changed the outbox');
     const after = await storageAndHeap();
 
     let catchUpMs = null;
@@ -75,7 +85,9 @@ async function runSample(plan, config) {
       await engine.sync();
       catchUpMs = performance.now() - began;
       check(engine.status === 'idle', `Warm sync ended with status ${engine.status}`);
-      check((await db._cursors.get(identity.channel)).lastMutationId === tailCursor.lastMutationId, 'Warm sync skipped the tail cursor');
+      const warmedCursor = await db._cursors.get(identity.channel);
+      check(warmedCursor.lastMutationId === tailCursor.lastMutationId
+        && warmedCursor.lastReceivedAt === tailCursor.lastReceivedAt, 'Warm sync skipped the tail cursor');
       check(await db.table('Student').count() === rows + 1 && await db.table('Student').get('student-tail'),
         'Warm replay did not preserve the snapshot and apply the new row');
       check(await db._outbox.count() === 0 && await db._history.get(edit.id), 'Warm sync did not acknowledge the queued edit');

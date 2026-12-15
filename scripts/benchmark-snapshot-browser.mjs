@@ -18,10 +18,13 @@ function setting(name, fallback, minimum = 1) {
 const rows = setting('MAAYO_BROWSER_ROWS', 3000);
 const chunkRows = setting('MAAYO_BROWSER_CHUNK_ROWS', 250);
 const samples = setting('MAAYO_BROWSER_SAMPLES', 7);
+const stopping = new AbortController();
+const pace = (ms) => delay(ms, undefined, { signal: stopping.signal });
 const latencyMs = setting('MAAYO_BROWSER_LATENCY_MS', 45, 0);
 const kibPerSecond = setting('MAAYO_BROWSER_KIB_PER_SECOND', 256);
 const timeoutMs = setting('MAAYO_BROWSER_TIMEOUT_MS', 120_000);
 const chrome = process.env.MAAYO_CHROME_PATH ?? 'google-chrome';
+const sandbox = process.env.MAAYO_CHROME_NO_SANDBOX !== '1';
 const browserVersion = execFileSync(chrome, ['--version'], { encoding: 'utf8', timeout: 5000 }).trim();
 if (rows <= chunkRows) throw new Error('MAAYO_BROWSER_ROWS must exceed MAAYO_BROWSER_CHUNK_ROWS');
 
@@ -85,7 +88,7 @@ async function body(request) {
 
 async function deliverChunk(response, state, index, cut) {
   const chunk = chunks[index];
-  await delay(latencyMs);
+  await pace(latencyMs);
   if (response.destroyed) return;
   response.writeHead(200, {
     'Content-Type': 'application/json',
@@ -97,14 +100,14 @@ async function deliverChunk(response, state, index, cut) {
   const quantumMs = 25;
   const quantum = Math.max(1, Math.floor(kibPerSecond * 1024 * quantumMs / 1000));
   for (let offset = 0; offset < stop; offset += quantum) {
-    await delay(quantumMs);
+    await pace(quantumMs);
     if (response.destroyed) return;
     const part = chunk.subarray(offset, Math.min(stop, offset + quantum));
     state.chunkBodyBytes += part.length;
     response.write(part);
   }
   if (cut) {
-    await delay(quantumMs);
+    await pace(quantumMs);
     response.destroy();
   } else {
     response.end();
@@ -132,7 +135,7 @@ const server = createServer(async (request, response) => {
       if (!state) return json(response, { error: 'Unknown sample' }, 404);
       if (route === 'stats') return json(response, state);
       if (route === 'sync/snapshot-packs/manifest') {
-        await delay(latencyMs);
+        await pace(latencyMs);
         if (response.destroyed) return;
         state.manifestBodyBytes += manifestBody.length;
         response.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end(manifestBody);
@@ -145,7 +148,7 @@ const server = createServer(async (request, response) => {
         const requestBody = await body(request);
         const ids = requestBody.mutations.map(({ id: mutationId }) => mutationId);
         state.pushes.push(ids);
-        await delay(latencyMs);
+        await pace(latencyMs);
         state.warmBodyBytes += json(response, {
           accepted: ids.map(mutationId => ({ id: mutationId, receivedAt: tailCursor.lastReceivedAt })),
           rejected: [],
@@ -156,14 +159,14 @@ const server = createServer(async (request, response) => {
         if (after.lastMutationId !== cursor.lastMutationId || after.lastReceivedAt !== cursor.lastReceivedAt) {
           return json(response, { error: 'Unexpected replay cursor' }, 400);
         }
-        await delay(latencyMs);
+        await pace(latencyMs);
         state.warmBodyBytes += json(response, { channel, mutations: [tail], cursor: tailCursor, hasMore: false });
       } else {
         json(response, { error: 'Unknown route' }, 404);
       }
     }
   } catch (error) {
-    if (response.headersSent) response.destroy();
+    if (stopping.signal.aborted || response.headersSent) response.destroy();
     else json(response, { error: String(error) }, 500);
   }
 });
@@ -177,16 +180,17 @@ function summarize(values) {
 const profile = await mkdtemp(join(tmpdir(), 'maayo-snapshot-browser-'));
 let browser;
 let exited;
-const timer = setTimeout(() => result.reject(new Error(`Browser benchmark timed out after ${timeoutMs} ms`)), timeoutMs);
+let timer;
 const interrupt = () => result.reject(new Error('Browser benchmark interrupted'));
-process.once('SIGINT', interrupt);
-process.once('SIGTERM', interrupt);
 try {
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
+  process.once('SIGINT', interrupt);
+  process.once('SIGTERM', interrupt);
+  timer = setTimeout(() => result.reject(new Error(`Browser benchmark timed out after ${timeoutMs} ms`)), timeoutMs);
   const args = ['--headless', '--no-first-run', '--disable-background-networking', '--disable-extensions',
     `--user-data-dir=${profile}`];
-  if (process.env.MAAYO_CHROME_NO_SANDBOX === '1') args.push('--no-sandbox');
+  if (!sandbox) args.push('--no-sandbox');
   browser = spawn(chrome, [...args, `http://127.0.0.1:${server.address().port}`], { stdio: ['ignore', 'ignore', 'pipe'] });
   let browserErrors = '';
   browser.stderr.setEncoding('utf8');
@@ -208,7 +212,7 @@ try {
   if (cold.length !== samples || resumed.length !== samples) throw new Error('Incomplete browser benchmark result');
   console.log(JSON.stringify({
     profile: { browserVersion, userAgent: report.browser, platform: platform(), arch: arch(), cpu: cpus()[0]?.model,
-      threads: availableParallelism(), memoryBytes: totalmem(), node: process.version, rows, chunkRows, samples, latencyMs, kibPerSecond, concurrency: 1 },
+      threads: availableParallelism(), memoryBytes: totalmem(), node: process.version, rows, chunkRows, samples, latencyMs, kibPerSecond, concurrency: 1, timeoutMs, sandbox },
     milliseconds: {
       cold: summarize(cold.map(item => item.installMs)),
       interruptedAttempt: summarize(resumed.map(item => item.interruptedMs)),
@@ -221,6 +225,7 @@ try {
   clearTimeout(timer);
   process.off('SIGINT', interrupt);
   process.off('SIGTERM', interrupt);
+  stopping.abort();
   server.close();
   server.closeAllConnections();
   if (browser && browser.exitCode === null && browser.signalCode === null) {

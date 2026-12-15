@@ -112,11 +112,11 @@ cursor.
 | `MAAYO_BROWSER_SAMPLES` | `7` |
 | `MAAYO_BROWSER_LATENCY_MS` | `45` before each sync response |
 | `MAAYO_BROWSER_KIB_PER_SECOND` | `256` for chunk response bodies |
-| `MAAYO_BROWSER_TIMEOUT_MS` | `120000` for the full run |
+| `MAAYO_BROWSER_TIMEOUT_MS` | `120000` for the browser run |
 
 The report includes individual timings, nearest-rank p50/p95/p99, response-body
-bytes, phase timings, and Chromium's origin storage and approximate JS heap
-estimates. The chunks use one transfer at a time over loopback with a simulated
+bytes written by the server, phase timings, and Chromium's origin storage and
+approximate JS heap estimates. The byte counts exclude HTTP headers. The chunks use one transfer at a time over loopback with a simulated
 response delay and bandwidth cap. Compare reports with the same profile.
 Containers without a usable Chromium sandbox can opt in to
 `MAAYO_CHROME_NO_SANDBOX=1` in an isolated test environment.
