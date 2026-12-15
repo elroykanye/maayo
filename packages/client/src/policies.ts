@@ -410,6 +410,19 @@ function materialiseManual(entityId: string, man: NonNullable<PolicyMeta['manual
   };
 }
 
+/** Built-in merges materialize JSON objects as entity records. */
+export function parseEntityPayload(payload: string): Record<string, unknown> | undefined {
+  try {
+    const value: unknown = JSON.parse(payload);
+    if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
+      return value as Record<string, unknown>;
+    }
+  } catch {
+    // Older stored records may not have a readable entity snapshot.
+  }
+  return undefined;
+}
+
 // --- the hook -------------------------------------------------------------------------
 
 export interface PolicyApplyOptions {
@@ -451,12 +464,8 @@ export function policyApply(opts: PolicyApplyOptions): PolicyApplyHook {
     } catch {
       return 'skipped'; // unknown entity type — same as the default apply
     }
-    let payload: Record<string, unknown>;
-    try {
-      payload = mutation.payload ? (JSON.parse(mutation.payload) as Record<string, unknown>) : {};
-    } catch {
-      return 'skipped'; // malformed payload must never poison the pull
-    }
+    const payload = mutation.op === 'DELETE' ? {} : parseEntityPayload(mutation.payload || '{}');
+    if (!payload) return 'skipped';
 
     // Server-authored fan-out (e.g. MANUAL conflict state): authoritative
     // materialised snapshot, merged verbatim outside per-policy gating.

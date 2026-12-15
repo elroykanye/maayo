@@ -2,7 +2,8 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import 'fake-indexeddb/auto';
 import { openDatabase } from '../database';
 import type { MaayoDatabase } from '../database';
-import { pull, type PullOptions } from '../pull';
+import { pull, type ApplyMutationHook, type PullOptions } from '../pull';
+import { policyApply } from '../policies';
 
 let db: MaayoDatabase;
 
@@ -88,6 +89,50 @@ describe('deterministic LWW tie-break', () => {
     await db.table('student').put({ id: 'stu-abc', name: 'Legacy', updatedAt: ts });
     await callPull([writeFrom('dev-A', 'mut-real', 'Real')]);
     expect((await db.table('student').get('stu-abc')).name).toBe('Real');
+  });
+});
+
+describe('legacy entity payload replay', () => {
+  const delegate: ApplyMutationHook = (_database, _mutation, applyDefault) => applyDefault();
+  const modes = [
+    { name: 'default merge', applyMutation: undefined },
+    { name: 'delegated merge', applyMutation: delegate },
+    { name: 'policy merge', applyMutation: policyApply({ policyFor: () => 'LWW' }) },
+  ];
+
+  it.each(modes)('skips old non-entity payloads and keeps valid changes in $name', async ({ applyMutation }) => {
+    const dbName = crypto.randomUUID();
+    db = openDatabase(dbName, { student: 'id, name', _syncmeta: 'key' });
+    try {
+      const changes = [
+        makeMutation({ id: 'legacy-list', entityId: 'old-list', payload: JSON.stringify([]) }),
+        makeMutation({ id: 'legacy-null', entityId: 'old-null', payload: JSON.stringify(null) }),
+        makeMutation({ id: 'normal-record', entityId: 'new-student' }),
+      ];
+      const onApplied = vi.fn();
+
+      const { result, cursor } = await callPull(changes, { applyMutation, onApplied });
+
+      expect(result).toEqual({ applied: 1, skipped: 2 });
+      expect(await db.table('student').toArray()).toMatchObject([{ id: 'new-student', name: 'Ada' }]);
+      expect((await db._history.toArray()).map(({ id }) => id)).toEqual(['normal-record']);
+      expect(await db._cursors.get('org:1')).toMatchObject(cursor);
+      expect(onApplied.mock.calls.map(([, outcome]) => outcome)).toEqual(['skipped', 'skipped', 'applied']);
+    } finally {
+      await db.delete();
+    }
+  });
+
+  it.each(modes)('keeps payload-free deletion supported in $name', async ({ applyMutation }) => {
+    db = openDatabase(crypto.randomUUID(), { student: 'id, name', _syncmeta: 'key' });
+    try {
+      const deletion = makeMutation({ op: 'DELETE', payload: JSON.stringify(null) });
+      const { result } = await callPull([deletion], { applyMutation, softDelete: true });
+      expect(result).toEqual({ applied: 1, skipped: 0 });
+      expect(await db.table('student').get(deletion.entityId)).toMatchObject({ deletedAt: deletion.clientTs });
+    } finally {
+      await db.delete();
+    }
   });
 });
 
