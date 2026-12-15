@@ -104,6 +104,11 @@ push and pull. The checks cover every installed row, the previous replica and
 cursor after interruption, the pending edit, chunk reuse, and the next replay
 cursor.
 
+`installSnapshotPackFromHttp` defaults to a 30-second timeout per manifest or
+chunk request, including reading the response body. Set `requestTimeoutMs`
+to allow more time on slower connections. After a timeout, the previous replica
+stays active and a new attempt can reuse verified chunks through the supplied cache.
+
 | Environment variable | Default |
 | --- | --- |
 | `MAAYO_CHROME_PATH` | `google-chrome` on PATH |
@@ -113,6 +118,7 @@ cursor.
 | `MAAYO_BROWSER_LATENCY_MS` | `45` before each sync response |
 | `MAAYO_BROWSER_KIB_PER_SECOND` | `256` for chunk response bodies |
 | `MAAYO_BROWSER_TIMEOUT_MS` | `120000` for the browser run |
+| `MAAYO_BROWSER_STALLED_CHUNK_TIMEOUT_MS` | `0`. Set to a positive request timeout to leave the second response open and verify that the client times out and resumes |
 | `MAAYO_BROWSER_QUOTA_BYTES` | `0`. Set to a positive byte count for one storage-pressure run |
 
 To check recovery from a real IndexedDB space limit in Chromium, run:

@@ -26,6 +26,7 @@ const pace = (ms) => delay(ms, undefined, { signal: stopping.signal });
 const latencyMs = setting('MAAYO_BROWSER_LATENCY_MS', 45, 0);
 const kibPerSecond = setting('MAAYO_BROWSER_KIB_PER_SECOND', 256);
 const timeoutMs = setting('MAAYO_BROWSER_TIMEOUT_MS', 120_000);
+const stalledChunkTimeoutMs = setting('MAAYO_BROWSER_STALLED_CHUNK_TIMEOUT_MS', 0, 0);
 const chrome = process.env.MAAYO_CHROME_PATH ?? 'google-chrome';
 const sandbox = process.env.MAAYO_CHROME_NO_SANDBOX !== '1';
 const browserVersion = execFileSync(chrome, ['--version'], { encoding: 'utf8', timeout: 5000 }).trim();
@@ -113,6 +114,7 @@ async function deliverChunk(response, state, index, cut) {
     response.write(part);
   }
   if (cut) {
+    if (stalledChunkTimeoutMs) return;
     await pace(quantumMs);
     response.destroy();
   } else {
@@ -130,7 +132,7 @@ const server = createServer(async (request, response) => {
     } else if (staticFiles.has(url.pathname)) {
       response.writeHead(200, { 'Content-Type': 'text/javascript' }).end(staticFiles.get(url.pathname));
     } else if (url.pathname === '/plan') {
-      json(response, { plans, rows, identity, cursor, tailCursor, quotaNotes });
+      json(response, { plans, rows, identity, cursor, tailCursor, quotaNotes, stalledChunkTimeoutMs });
     } else if (quotaBytes && request.method === 'POST' && url.pathname === '/quota/limit') {
       json(response, await setQuota(quotaBytes));
     } else if (quotaBytes && request.method === 'POST' && url.pathname === '/quota/release') {
@@ -233,7 +235,7 @@ try {
   console.log(JSON.stringify({
     profile: { browserVersion, userAgent: report.browser, platform: platform(), arch: arch(), cpu: cpus()[0]?.model,
       threads: availableParallelism(), memoryBytes: totalmem(), node: process.version, rows, chunkRows, samples, latencyMs, kibPerSecond, concurrency: 1, timeoutMs, sandbox,
-      ...(quotaBytes ? { quotaBytes } : {}) },
+      ...(quotaBytes ? { quotaBytes } : {}), ...(stalledChunkTimeoutMs ? { stalledChunkTimeoutMs } : {}) },
     milliseconds: quota ? {
       quotaFailure: quota.interruptedMs,
       retry: quota.installMs,
