@@ -37,7 +37,53 @@ In Spring, a refreshed manifest can share unchanged chunks with an earlier, stil
 
 Snapshot packs use their own protocol version. Version 2 hashes JSON encoded in UTF-8 with object keys sorted by UTF-16 code unit and numbers serialized in ECMAScript form. Spring and TypeScript use the same cache key, with each identity field URI-encoded and joined by `|`. Upgrade snapshot clients before enabling a version 2 producer. Upgraded clients read both versions. During the rollout, a TypeScript `SnapshotPackService` or `buildSnapshotPack` can emit version 1 with `protocolVersion: 1`. The `/sync/checkpoint` format has a separate version.
 
-Clients call `installSnapshotPackFromHttp()` for the standard HTTP path or `installSnapshotPack()` for a custom transport. The client verifies the manifest before requesting chunks and only caches chunks whose content and size match it. A retry reuses complete chunks and downloads any missing or unreadable ones. If a download fails, the client cancels the other requests from that attempt. Cache failures do not block a valid pack. The client installs the complete generation in one IndexedDB transaction. `_outbox` is never part of that transaction; failure leaves the prior replica and cursor intact.
+### Automatic bootstrap and retention recovery
+
+Set `checkpoint.snapshotPack` on `SyncEngine` to use packs for a fresh
+replica and when the server reports a cursor outside its retained log. The
+engine installs the complete pack, then tails from its compound cursor.
+
+```ts
+import { MemorySnapshotChunkCache, SyncEngine } from '@maayo/client';
+
+const engine = new SyncEngine({
+  baseUrl: 'https://sync.example.com',
+  dbName: authenticatedReplicaName,
+  tables: { Student: 'id' },
+  channels: ['org:1'],
+  authHeaders: () => ({ Authorization: `Bearer ${getToken()}` }),
+  checkpoint: {
+    projectionKey: 'reader',
+    expectedProjectionRevision: 'grants:7',
+    supportedSchemaVersion: '3',
+    replaceEntityTypes: ['Student'],
+    snapshotPack: {
+      tenantId: 'tenant-a',
+      cache: new MemorySnapshotChunkCache(),
+    },
+  },
+});
+engine.start();
+```
+
+Working sets supply tenant, projection and schema from their descriptors.
+Static channels take `tenantId` from the snapshot pack config, as a string or a
+resolver called with the channel. Configure the manifest and chunk endpoints
+before enabling this option. If a pack fails, the cycle reports an error and
+can retry with the same cache. The ordinary checkpoint path stays available to
+clients using `checkpoint` without `snapshotPack`.
+
+### Direct installation
+
+Use `installSnapshotPackFromHttp()` to control when to install, or
+`installSnapshotPack()` for a custom transport. The client verifies the
+manifest before requesting chunks and caches only chunks whose content and
+size match it. A retry reuses complete chunks and downloads any missing or
+unreadable ones. If a download fails, the client cancels the other requests
+from that attempt. Cache failures do not block a valid pack. The client
+installs the complete generation in one IndexedDB transaction. `_outbox`
+stays outside that transaction, so a failed activation leaves the prior
+replica and cursor intact.
 
 Activation keeps the generation atomic while making its internal work bounded: each acquired chunk is verified once before activation, entity writes use chunk-sized `bulkPut` calls, and the cursor is committed last in the same transaction. The installer does not flatten the pack or construct and hash a second monolithic checkpoint. `onPhase` reports post-commit timings for acquisition, verification, planning, deletion, writes, metadata, history, cursor, and commit; observer errors cannot change committed state. Acquisition includes per-chunk verification. The verification phase reports the manifest and complete-pack checks.
 
@@ -75,7 +121,7 @@ Endpoints are `GET /sync/snapshot-packs/manifest?channel=...` and `GET /sync/sna
 2. Keep existing `/sync/checkpoint` configuration during rollout; replay-only and checkpoint clients remain supported.
 3. Add the snapshot source/store and tenant/projection resolvers server-side.
 4. Move screens from static `channels` to dynamic working-set calls one route or viewport at a time.
-5. Enable pack bootstrap with `installSnapshotPackFromHttp`; remove application-owned checkpoint wrappers after all supported clients understand packs.
+5. Enable pack bootstrap with `checkpoint.snapshotPack` or call `installSnapshotPackFromHttp` directly. Remove application-owned checkpoint wrappers after all supported clients understand packs.
 
 `metaTable` users no longer duplicate LWW winners in cursor records. Installations without `metaTable` retain the legacy cursor winner representation.
 

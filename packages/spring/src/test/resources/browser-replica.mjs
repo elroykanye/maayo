@@ -185,10 +185,70 @@ async function recoverAfterArchive() {
   }
 }
 
+async function recoverUsingSnapshotPack(floor, expectedFinal) {
+  const dbName = `maayo-spring-pack-recovery-${crypto.randomUUID()}`;
+  const browserFetch = globalThis.fetch;
+  const requests = [];
+  const engine = new SyncEngine({
+    baseUrl: location.origin, dbName, tables, channels: [channel],
+    authHeaders: () => ({ 'If-None-Match': '"cached-checkpoint"' }),
+    checkpoint: {
+      projectionKey: 'reader + fixture', expectedProjectionRevision: 'grants:1',
+      supportedSchemaVersion: 'browser-v1', replaceEntityTypes: ['Student'],
+      snapshotPack: { tenantId: 'test tenant/一', concurrency: 1 },
+    },
+  });
+  try {
+    const students = engine.db.table('Student');
+    await students.put({ id: 'stale-pack-copy' });
+    await engine.db._cursors.put({
+      channel, lastMutationId: 'archived-pack-cursor', lastReceivedAt: '2025-09-01T00:00:00Z',
+    });
+    globalThis.fetch = async (input, init) => {
+      const url = new URL(input, location.origin);
+      const response = await browserFetch(input, init);
+      requests.push({
+        path: url.pathname, status: response.status,
+        hasValidator: new Headers(init.headers).has('If-None-Match'),
+        lastMutationId: url.searchParams.get('lastMutationId'),
+        lastReceivedAt: url.searchParams.get('since'),
+        ...(url.pathname === '/sync/snapshot-packs/manifest' && response.ok
+          ? { protocolVersion: (await response.clone().json()).protocolVersion } : {}),
+      });
+      return response;
+    };
+    await engine.sync();
+    check(engine.status === 'idle', `Engine snapshot recovery ended with status ${engine.status}`);
+    check(requests[0].path === '/sync/changes' && requests[0].status === 409
+      && requests[0].lastMutationId === 'archived-pack-cursor', 'Engine did not try the archived cursor');
+    const manifest = requests[1];
+    check(manifest.path === '/sync/snapshot-packs/manifest' && manifest.status === 200
+      && manifest.protocolVersion === 2 && !manifest.hasValidator, 'Engine did not request a full Spring v2 snapshot manifest');
+    check(requests.slice(2, 4).every(item => item.path.startsWith('/sync/snapshot-packs/chunks/')
+      && item.status === 200 && !item.hasValidator), 'Engine did not receive both signed Spring snapshot chunks');
+    check(requests[4].path === '/sync/changes' && requests[4].lastMutationId === floor.lastMutationId
+      && requests[4].lastReceivedAt === floor.lastReceivedAt, 'Engine did not tail the snapshot compound cursor');
+    check(requests.slice(4).every(item => item.path === '/sync/changes' && item.status === 200),
+      'Engine replay did not finish using retained pages');
+    const cursor = await engine.db._cursors.get(channel);
+    check(cursor.lastMutationId === expectedFinal.lastMutationId && cursor.lastReceivedAt === expectedFinal.lastReceivedAt
+      && await students.count() === 5 && !(await students.get('stale-pack-copy'))
+      && (await students.get('student-1'))?.name === 'Zoë' && (await students.get('student-2'))?.name === 'Ada revised'
+      && (await students.get('student-returning'))?.name === 'Edited during offline period',
+      'Pack recovery did not materialize the full replica and retained tail');
+    return { cursor, requests };
+  } finally {
+    globalThis.fetch = browserFetch;
+    engine.stop();
+    await engine.db.delete();
+  }
+}
+
 let report;
 try {
   const pack = await installAndReplay();
-  report = { ...pack, recovery: await recoverAfterArchive() };
+  const recovery = await recoverAfterArchive();
+  report = { ...pack, recovery, packRecovery: await recoverUsingSnapshotPack(pack.snapshotCursor, recovery.cursor) };
 } catch (error) {
   report = { ok: false, error: error.stack ?? String(error) };
 }

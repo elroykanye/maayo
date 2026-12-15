@@ -9,6 +9,7 @@ import {
 } from '@maayo/protocol';
 import { readReplicaGeneration, type MaayoDatabase } from './database';
 import { fetchWithTimeout } from './transport';
+import { SyncHttpError } from './pull';
 import {
   CHECKPOINT_PROTOCOL_VERSION,
   installVerifiedCheckpointChunks,
@@ -59,6 +60,14 @@ export interface SnapshotPackHttpOptions extends SnapshotPackInstallOptions {
   signal?: AbortSignal;
 }
 
+class SnapshotPackHttpError extends SyncHttpError {
+  constructor(resource: 'manifest' | 'chunk', response: Response) {
+    super('pull', response.status, response.statusText);
+    this.name = 'SnapshotPackHttpError';
+    this.message = `Snapshot ${resource} request failed: ${response.status}`;
+  }
+}
+
 /** Download a projection-bound manifest and its missing chunks, then atomically activate it. */
 export async function installSnapshotPackFromHttp(
   db: MaayoDatabase,
@@ -70,7 +79,7 @@ export async function installSnapshotPackFromHttp(
   const manifestUrl = new URL(`${options.baseUrl.replace(/\/$/, '')}/sync/snapshot-packs/manifest`);
   manifestUrl.searchParams.set('channel', options.expectedChannel);
   const body = await fetchWithTimeout<unknown>(manifestUrl, { headers, signal: options.signal }, async (response) => {
-    if (!response.ok) throw new Error(`Snapshot manifest request failed: ${response.status}`);
+    if (!response.ok) throw new SnapshotPackHttpError('manifest', response);
     return response.json();
   }, options.requestTimeoutMs, fetcher);
   if (!isSnapshotPackManifest(body)) throw new Error('Invalid snapshot pack manifest');
@@ -82,7 +91,7 @@ export async function installSnapshotPackFromHttp(
     if (!manifest.deliveryToken) throw new Error('Snapshot pack manifest has no delivery token');
     chunkUrl.searchParams.set('token', manifest.deliveryToken);
     return fetchWithTimeout<SnapshotPackChunk>(chunkUrl, { headers, signal }, async (response) => {
-      if (!response.ok) throw new Error(`Snapshot chunk request failed: ${response.status}`);
+      if (!response.ok) throw new SnapshotPackHttpError('chunk', response);
       return response.json();
     }, options.requestTimeoutMs, fetcher);
   }, { ...options, expectedGeneration }, options.signal);
