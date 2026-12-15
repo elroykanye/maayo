@@ -61,3 +61,5 @@ export {
   DuplicateMutationError,
   isDuplicateMutationError,
 } from './errors';
+
+export { INVALID_MUTATION, INVALID_MUTATION_PAYLOAD, readMutationBatch, validateMutation } from './mutation-validation';

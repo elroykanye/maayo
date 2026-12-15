@@ -54,7 +54,17 @@ Authorization: Bearer <token>
 - `PATCH` — `payload` carries ONLY the changed fields (+ `id`). Under
   `FIELD_LWW` this is what lets two devices' concurrent edits to different
   fields both survive; under plain LWW it behaves like `UPDATE`.
-- `DELETE` — `payload` may be empty; `entityId` names the row.
+- `DELETE` — `entityId` names the row. Its `payload` may be omitted, empty, or contain
+  JSON `null`. If omitted, the server stores `{}`.
+
+Servers check writes before persistence. CREATE, UPDATE, and PATCH payloads must
+decode to JSON objects. Mutation IDs may be up to 26 characters. Channel, entity
+type, entity ID, author ID, and device ID may be up to 255 characters, matching the
+built-in Spring schema. A batch needs a `mutations` array and every entry needs
+a string ID. Otherwise the server returns `400` without saving any rows. Within
+a readable batch, an invalid row gets `invalid_mutation` or `invalid_payload`.
+The other rows are still eligible to save. The client retains invalid rows in
+quarantine so they can be inspected and handled without automatic retries.
 
 ### Causality (`parentIds`)
 
@@ -67,8 +77,8 @@ this entity when it wrote. Conventions used by policy-aware merges:
 - `MANUAL` treats a write whose parents don't include the current winner as
   CONCURRENT with it (a conflict when the values differ).
 
-Legacy clients may keep sending `[]`; policy merges have deterministic
-fallbacks for parent-less mutations.
+Legacy clients can send `[]` or omit `parentIds`. The server treats either as an
+empty parent list, and policy merges use deterministic fallbacks.
 
 ### Server-authored mutations
 
