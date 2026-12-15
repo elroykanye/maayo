@@ -26,7 +26,7 @@ async function storageQuota(action) {
 }
 
 async function runSample(plan, config) {
-  const { identity, cursor, tailCursor, rows, quotaNotes } = config;
+  const { identity, cursor, tailCursor, rows, quotaNotes, stalledChunkTimeoutMs } = config;
   const hasQuota = plan.mode === 'quota';
   const needsRetry = plan.mode !== 'cold';
   const quotaBytes = hasQuota ? await storageQuota('limit') : null;
@@ -40,6 +40,7 @@ async function runSample(plan, config) {
     baseUrl, tenantId: identity.tenantId, expectedChannel: identity.channel,
     expectedProjectionKey: identity.projectionKey, expectedProjectionRevision: identity.projectionRevision,
     supportedSchemaVersion: identity.schemaVersion,
+    requestTimeoutMs: stalledChunkTimeoutMs || undefined,
     replaceEntityTypes: ['Student'], concurrency: 1, cache, onPhase: event => phases.push(event),
   };
   let engine;
@@ -77,6 +78,7 @@ async function runSample(plan, config) {
           `Expected an IndexedDB QuotaExceededError after downloading all chunks, got ${errorName} / ${nativeAbort}: ${JSON.stringify(afterDrop.requests)}`);
         check(phases.length === 0, 'Failed activation reported committed phases');
       } else {
+        if (stalledChunkTimeoutMs) check(errorName === 'TimeoutError', `Stalled response produced ${errorName}`);
         check(errorName && afterDrop.requests[0] === 1 && afterDrop.requests[1] === 1
           && afterDrop.requests.slice(2).every(value => value === 0),
         `The expected chunk interruption did not occur: ${JSON.stringify(afterDrop.requests)}`);
@@ -130,7 +132,8 @@ async function runSample(plan, config) {
     }
     return {
       mode: plan.mode, installMs, interruptedMs, catchUpMs,
-      ...(hasQuota ? { quotaBytes, errorName, nativeAbort } : {}),
+      ...(needsRetry ? { errorName } : {}),
+      ...(hasQuota ? { quotaBytes, nativeAbort } : {}),
       chunkBodyBytes: observed.chunkBodyBytes,
       manifestBodyBytes: observed.manifestBodyBytes,
       warmBodyBytes: observed.warmBodyBytes,
