@@ -223,6 +223,16 @@ history is evicted. Older authoritative audit data stays server-side.
 
 When `/sync/changes` receives a cursor older than retained replay history, return `409` with
 `{"code":"CHECKPOINT_REQUIRED","channel":"..."}` before reading or returning a partial tail.
+Express and Nest stores that archive mutations can implement `readRetainedChanges(request)`.
+Read the retained floor and the ordered page from one consistent database snapshot, or hold
+the same lock as archival across both reads. A first pull has `after: null` and also needs checkpoint recovery if its full
+history is unavailable. If replay would leave a gap, return `{ kind: 'checkpoint-required',
+retainedLogFloor }`. The adapter returns the floor and `checkpointPath` in a non-cacheable
+`409` response. Otherwise return `{ kind: 'available', rows }` in compound cursor order, up
+to the requested limit including the lookahead row. When this method is present, it handles
+all replay requests. The older `isCursorRetained` hook performs a separate read and cannot
+guarantee a complete page if archival runs concurrently.
+
 A replay-only server may omit `/sync/checkpoint`; fresh clients fall back to full replay on `404`.
 
 ---

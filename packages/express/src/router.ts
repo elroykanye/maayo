@@ -92,23 +92,35 @@ export function maayoRouter(options: MaayoRouterOptions): Router {
       return;
     }
 
+    const sinceDate = hasSince ? new Date(since) : null;
+    if (sinceDate && Number.isNaN(sinceDate.getTime())) {
+      res.status(400).json({ error: 'since must be a valid ISO-8601 timestamp' });
+      return;
+    }
+    const after = sinceDate && hasLastMutationId ? { lastReceivedAt: sinceDate, lastMutationId } : null;
+
     let rows: SavedMutation[];
-    if (hasSince && hasLastMutationId) {
-      const sinceDate = new Date(since);
-      if (Number.isNaN(sinceDate.getTime())) {
-        res.status(400).json({ error: 'since must be a valid ISO-8601 timestamp' });
+    if (store.readRetainedChanges) {
+      const replay = await store.readRetainedChanges({ channel, after, limit: limit + 1 });
+      if (replay.kind === 'checkpoint-required') {
+        res.status(409).set('Cache-Control', 'no-store').json({
+          code: CHECKPOINT_REQUIRED, channel,
+          retainedLogFloor: replay.retainedLogFloor, checkpointPath: '/sync/checkpoint',
+        });
         return;
       }
+      rows = replay.rows;
+    } else if (after) {
       if (store.isCursorRetained
-        && !(await store.isCursorRetained(channel, sinceDate, lastMutationId))) {
-        res.status(409).json({ code: CHECKPOINT_REQUIRED, channel });
+        && !(await store.isCursorRetained(channel, after.lastReceivedAt, after.lastMutationId))) {
+        res.status(409).set('Cache-Control', 'no-store').json({ code: CHECKPOINT_REQUIRED, channel });
         return;
       }
       if (!store.findChangesByCursor) {
         res.status(501).json({ error: 'store does not support compound-cursor pagination' });
         return;
       }
-      rows = await store.findChangesByCursor(channel, sinceDate, lastMutationId, limit + 1);
+      rows = await store.findChangesByCursor(channel, after.lastReceivedAt, after.lastMutationId, limit + 1);
     } else {
       rows = await store.findChanges(channel, null, limit + 1);
     }

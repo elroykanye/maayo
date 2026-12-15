@@ -138,6 +138,51 @@ describe('maayoRouter HTTP boundary', () => {
     expect(response.status).toBe(501);
   });
 
+  it('reads a retained page or returns explicit checkpoint recovery from the same store operation', async () => {
+    const channel = 'org:wire';
+    const receivedAt = new Date('2026-09-02T12:00:00Z');
+    const floor = { lastMutationId: 'm-1', lastReceivedAt: receivedAt.toISOString() };
+    const rows = ['m-2', 'm-3'].map((id) => ({ mutation: makeMutation(id), receivedAt }));
+    const readRetainedChanges = vi.fn(async ({ after }: { after: { lastMutationId: string } | null }) => {
+      if (after?.lastMutationId !== floor.lastMutationId) {
+        return { kind: 'checkpoint-required', retainedLogFloor: floor } as const;
+      }
+      return { kind: 'available', rows } as const;
+    });
+    const store = Object.assign(new ConcurrentUniqueStore(), { readRetainedChanges });
+    const legacyRead = vi.spyOn(store, 'findChanges');
+    const baseUrl = await startServer(store);
+
+    const bootstrap = await fetch(`${baseUrl}/sync/changes?channel=org%3Awire&limit=1`);
+    expect(bootstrap.status).toBe(409);
+    expect(bootstrap.headers.get('cache-control')).toBe('no-store');
+    expect(await bootstrap.json()).toEqual({
+      code: 'CHECKPOINT_REQUIRED', channel, retainedLogFloor: floor, checkpointPath: '/sync/checkpoint',
+    });
+
+    const params = new URLSearchParams({
+      channel, limit: '1', since: floor.lastReceivedAt, lastMutationId: floor.lastMutationId,
+    });
+    const continuation = await fetch(`${baseUrl}/sync/changes?${params}`);
+    expect(continuation.status).toBe(200);
+    expect(await continuation.json()).toEqual({
+      channel, mutations: [rows[0].mutation], hasMore: true,
+      cursor: { lastMutationId: rows[0].mutation.id, lastReceivedAt: floor.lastReceivedAt },
+    });
+
+    params.set('lastMutationId', 'm-0');
+    const stale = await fetch(`${baseUrl}/sync/changes?${params}`);
+    expect(stale.status).toBe(409);
+    expect(await stale.json()).toMatchObject({ code: 'CHECKPOINT_REQUIRED', retainedLogFloor: floor });
+
+    expect(readRetainedChanges.mock.calls).toEqual([
+      [{ channel, after: null, limit: 2 }],
+      [{ channel, after: { lastReceivedAt: receivedAt, lastMutationId: 'm-1' }, limit: 2 }],
+      [{ channel, after: { lastReceivedAt: receivedAt, lastMutationId: 'm-0' }, limit: 2 }],
+    ]);
+    expect(legacyRead).not.toHaveBeenCalled();
+  });
+
   it('pages tied timestamps exactly once through the compound store seam', async () => {
     const store = new TiedCursorStore();
     const baseUrl = await startServer(store);
