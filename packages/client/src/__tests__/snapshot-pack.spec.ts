@@ -75,6 +75,24 @@ describe('snapshot-pack activation', () => {
     expect(await db._cursors.get('org:1')).toMatchObject({ lastMutationId: 'm-9' });
   });
 
+  it('installs a complete pack even when the retry cache is smaller than the pack', async () => {
+    const db = openDatabase(crypto.randomUUID(), { Student: 'id' });
+    const built = await pack();
+    const cache = new MemorySnapshotChunkCache(1);
+    try {
+      await installSnapshotPack(db, built.manifest, async (_reference, index) => built.chunks[index], {
+        expectedChannel: 'org:1', expectedProjectionKey: 'teacher:42',
+        supportedSchemaVersion: '3', replaceEntityTypes: ['Student'],
+        cache, now: clock, concurrency: 1,
+      });
+      expect(await db.table('Student').count()).toBe(5);
+      expect(await cache.get(built.chunks[0].digest)).toBeUndefined();
+      expect(await cache.get(built.chunks.at(-1)!.digest)).toBeDefined();
+    } finally {
+      await db.delete();
+    }
+  });
+
   it('replaces an incomplete cached chunk during a resumed download', async () => {
     const db = openDatabase(crypto.randomUUID(), { Student: 'id' });
     const built = await pack();

@@ -23,8 +23,33 @@ export interface SnapshotChunkCache {
 
 export class MemorySnapshotChunkCache implements SnapshotChunkCache {
   private readonly chunks = new Map<string, SnapshotPackChunk>();
-  async get(digest: string): Promise<SnapshotPackChunk | undefined> { return this.chunks.get(digest); }
-  async put(chunk: SnapshotPackChunk): Promise<void> { this.chunks.set(chunk.digest, chunk); }
+
+  constructor(private readonly maxChunks = 256) {
+    if (!Number.isSafeInteger(maxChunks) || maxChunks < 1) {
+      throw new Error('Snapshot chunk cache capacity must be a positive integer');
+    }
+  }
+
+  async get(digest: string): Promise<SnapshotPackChunk | undefined> {
+    const chunk = this.chunks.get(digest);
+    if (!chunk) return;
+    this.chunks.delete(digest);
+    this.chunks.set(digest, chunk);
+    return chunk;
+  }
+
+  async put(chunk: SnapshotPackChunk): Promise<void> {
+    this.chunks.delete(chunk.digest);
+    this.chunks.set(chunk.digest, chunk);
+    if (this.chunks.size <= this.maxChunks) return;
+
+    const oldest = this.chunks.keys().next();
+    if (!oldest.done) this.chunks.delete(oldest.value);
+  }
+
+  clear(): void {
+    this.chunks.clear();
+  }
 }
 
 export interface SnapshotPackInstallOptions extends CheckpointInstallOptions {
