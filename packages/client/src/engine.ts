@@ -27,6 +27,7 @@ import {
 } from './checkpoint';
 import { POLICY_APPLY_OPTIONS, type PolicyApplyHook } from './policies';
 import { WorkingSetRegistry, type WorkingSetDescriptor } from './working-set';
+import { compareInstants } from './instant';
 
 export type SyncPhase =
   | 'auth'
@@ -273,10 +274,11 @@ export class SyncEngine {
 
   /** Returns all recorded mutations for a record, oldest first. */
   async history(entityType: string, entityId: string): Promise<HistoryRow[]> {
-    return this.db._history
+    const rows = await this.db._history
       .where('[entityType+entityId]')
       .equals([entityType, entityId])
-      .sortBy('clientTs');
+      .toArray();
+    return rows.sort((a, b) => compareInstants(a.clientTs, b.clientTs));
   }
 
   /**

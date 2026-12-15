@@ -42,6 +42,7 @@
  */
 import type { Mutation, SyncPolicy } from '@maayo/protocol';
 import { assertNotInternalStore, DEFAULT_POLICY_META_TABLE, isReplicaEntityTable, type MaayoDatabase } from './database';
+import { compareInstants } from './instant';
 import type { ApplyMutationHook, ApplyOutcome } from './pull';
 
 // --- persisted bookkeeping ----------------------------------------------------
@@ -117,7 +118,8 @@ const MANUAL_UPS_CAP = 50;
 type Tuple = readonly [string, string, string];
 
 function cmpTuple(a: Tuple, b: Tuple): number {
-  if (a[0] !== b[0]) return a[0] < b[0] ? -1 : 1;
+  const timeOrder = compareInstants(a[0], b[0]);
+  if (timeOrder !== 0) return timeOrder;
   if (a[1] !== b[1]) return a[1] < b[1] ? -1 : 1;
   if (a[2] !== b[2]) return a[2] < b[2] ? -1 : 1;
   return 0;
@@ -219,7 +221,7 @@ function applyLww(
 /** "No CREATE seen yet" sentinel — sorts after every real timestamp, so the
  * first CREATE always replaces it. (Seeding from an UPDATE's tuple would
  * wrongly block a CREATE with a later timestamp.) */
-const NO_CREATE_TUPLE: StoredTuple = { t: String.fromCharCode(0xffff), d: '', m: '' };
+const NO_CREATE_TUPLE: StoredTuple = { t: '\uffff', d: '', m: '' };
 
 function applyAppendOnly(
   row: Record<string, unknown> | undefined,
@@ -235,7 +237,7 @@ function applyAppendOnly(
   if (m.op !== 'CREATE') {
     return { action: 'skip', meta: current }; // immutable ledger
   }
-  if (cmpTuple(tupleOf(m), asTuple(current)) < 0) {
+  if (current.t === NO_CREATE_TUPLE.t || cmpTuple(tupleOf(m), asTuple(current)) < 0) {
     const next = { ...current, ...storedTuple(m), head: m.id };
     return { action: 'put', row: { ...payload, id: m.entityId }, meta: next };
   }

@@ -83,6 +83,16 @@ describe('deterministic LWW tie-break', () => {
     expect((await db.table('student').get('stu-abc')).name).toBe('New');
   });
 
+  it.each([
+    ['2026-09-01T00:00:00Z', '2026-09-01T00:00:00.001Z'],
+    ['2026-09-01T01:00:00+01:00', '2026-09-01T00:00:00.000000001Z'],
+    ['2026-08-31T18:59:59.999999999-05:00', '2026-09-01T00:00:00Z'],
+  ])('orders replay by the represented instant (%s before %s)', async (earlier, later) => {
+    await callPull([makeMutation({ id: 'z-earlier', clientTs: earlier, payload: '{"name":"Earlier"}' })]);
+    await callPull([makeMutation({ id: 'a-later', clientTs: later, payload: '{"name":"Later"}' })]);
+    expect((await db.table('student').get('stu-abc')).name).toBe('Later');
+  });
+
   it.each([false, true])('keeps the materialized winner ahead of historical candidates (custom hook: %s)', async (custom) => {
     const opts: Partial<PullOptions> = custom ? { applyMutation: (_db, _mutation, apply) => apply() } : {};
     await callPull([makeMutation({

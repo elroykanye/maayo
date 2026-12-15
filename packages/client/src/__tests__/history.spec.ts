@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach } from 'vitest';
 import 'fake-indexeddb/auto';
 import { openDatabase } from '../database';
 import { applyMutationPage } from '../bulk';
+import { SyncEngine } from '../engine';
 import { enqueue, markSynced, purgeSynced } from '../outbox';
 import type { MaayoDatabase } from '../database';
 
@@ -80,6 +81,25 @@ describe('local mutation history', () => {
     expect(entries).toHaveLength(2);
     expect(entries[0].op).toBe('CREATE');
     expect(entries[1].op).toBe('UPDATE');
+  });
+
+  it('returns audit history in instant order across fractional formats', async () => {
+    const engine = new SyncEngine({ baseUrl: 'http://test', dbName: db.name, tables: { student: 'id, name' }, channels: [] });
+    try {
+      const event = {
+        channel: 'org:1', entityType: 'student', entityId: 'stu-4', op: 'UPDATE' as const,
+        payload: '{}', authorIdentityId: 'u1', deviceId: 'dev', receivedAt: '2026-09-01T00:00:01Z',
+        source: 'remote' as const,
+      };
+      await db._history.bulkPut([
+        { ...event, id: 'older', clientTs: '2026-09-01T00:00:00Z' },
+        { ...event, id: 'newer', clientTs: '2026-09-01T00:00:00.001Z' },
+      ]);
+      expect((await engine.history('student', 'stu-4')).map(row => row.id)).toEqual(['older', 'newer']);
+    } finally {
+      engine.stop();
+      await db.delete();
+    }
   });
 });
 
