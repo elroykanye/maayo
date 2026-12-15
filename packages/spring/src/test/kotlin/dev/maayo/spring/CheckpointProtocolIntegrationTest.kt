@@ -31,6 +31,27 @@ class CheckpointProtocolIntegrationTest {
     private val resolver = DefaultCheckpointProjectionResolver()
 
     @Test
+    fun `retained replay respects the page limit when a provider returns extra rows`() {
+        val repository = RecordingRepository()
+        val rows = (1..3).map { index ->
+            saved("m-$index", "student-$index", "CREATE", """{"name":"Student $index"}""", index.toLong())
+        }
+        val mvc = changesMvc(repository, FixedProvider(replay = RetainedReplay.Available(rows)))
+
+        mvc.get("/sync/changes") {
+            param("channel", "org:one")
+            param("limit", "1")
+        }.andExpect {
+            status { isOk() }
+            jsonPath("$.mutations.length()") { value(1) }
+            jsonPath("$.mutations[0].id") { value("m-1") }
+            jsonPath("$.cursor.lastMutationId") { value("m-1") }
+            jsonPath("$.hasMore") { value(true) }
+        }
+        assertEquals(0, repository.readCount)
+    }
+
+    @Test
     fun `stale replay returns explicit CHECKPOINT_REQUIRED without reading an unsafe tail`() {
         val repository = RecordingRepository()
         val floor = Cursor("01HFLOOR000000000000000001", "2026-09-01T00:00:00Z")

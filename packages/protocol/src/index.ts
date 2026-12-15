@@ -11,6 +11,8 @@ export type {
   Cursor,
   ChangesResponse,
   ChangesQuery,
+  RetainedReplay,
+  RetainedReplayRequest,
 } from './changes';
 
 export type { SyncPolicy, EntitySchema, SchemaResponse } from './schema';

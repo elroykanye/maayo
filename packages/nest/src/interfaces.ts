@@ -2,6 +2,8 @@ import type {
   CheckpointProvider as ProtocolCheckpointProvider,
   SnapshotPackProvider as ProtocolSnapshotPackProvider,
   Mutation,
+  RetainedReplay,
+  RetainedReplayRequest,
 } from '@maayo/protocol';
 
 export interface SavedMutation {
@@ -18,6 +20,8 @@ export interface MaayoStore {
   insertOrRead(mutations: Mutation[]): Promise<SavedMutation[]>;
   /** Return mutations for channel and all sub-channels, since date, capped at limit. */
   findChanges(channel: string, since: Date | null, limit: number): Promise<SavedMutation[]>;
+  /** Use the same transaction or consistent read view for the retained floor and the ordered page. */
+  readRetainedChanges?(request: RetainedReplayRequest): Promise<RetainedReplay<SavedMutation>>;
   /** Continue after a compound (receivedAt, mutationId) cursor, in ascending order. */
   findChangesByCursor?(
     channel: string,
@@ -25,7 +29,7 @@ export interface MaayoStore {
     lastMutationId: string,
     limit: number,
   ): Promise<SavedMutation[]>;
-  /** Return false when this compound cursor predates retained replay history. */
+  /** Legacy separate floor check. Use readRetainedChanges when archiving a live log. */
   isCursorRetained?(channel: string, since: Date, lastMutationId: string): Promise<boolean>;
 }
 

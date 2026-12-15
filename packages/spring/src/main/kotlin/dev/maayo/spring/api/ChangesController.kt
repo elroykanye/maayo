@@ -82,7 +82,7 @@ class ChangesController(
         }
 
         val hasMore = rows.size > effectiveLimit
-        val page = if (hasMore) rows.dropLast(1) else rows
+        val page = if (hasMore) rows.take(effectiveLimit) else rows
 
         val cursor = buildCursor(page)
 
