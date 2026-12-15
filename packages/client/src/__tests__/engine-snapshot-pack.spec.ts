@@ -146,6 +146,22 @@ describe('SyncEngine snapshot-pack recovery', () => {
     }
   });
 
+  it('rejects simultaneous snapshot subscriptions with different schemas for one channel', async () => {
+    const engine = makeEngine(undefined, true);
+    const descriptor = {
+      id: 'visible', tenantId: 'tenant-a', channel: 'org:1',
+      projectionKey: 'reader', projectionRevision: 'grants:7', schemaVersion: '3',
+    };
+    try {
+      engine.subscribe(descriptor);
+      expect(() => engine.subscribe({ ...descriptor, id: 'another', schemaVersion: '4' }))
+        .toThrow(/conflicting projection identity/);
+    } finally {
+      engine.stop();
+      await engine.db.delete();
+    }
+  });
+
   it.each([403, 404, 503])('preserves the replica and does not fall back when the pack manifest returns %i', async (status) => {
     const onAuthError = vi.fn();
     const engine = makeEngine(onAuthError);

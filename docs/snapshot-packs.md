@@ -31,7 +31,10 @@ the configured replica tables and resets shared cursors so the other channels ca
 
 Use `SnapshotPackService` with a `SnapshotPackSource` and `SnapshotPackStore`, or implement the narrow `SnapshotPackProvider` interface. `MemorySnapshotPackStore` is intended for one-process deployments. It removes expired entries on the next read or write and retains shared chunks until all packs that reference them have expired. Production stores can place immutable chunks in an object store/CDN while keeping manifests in a short-lived cache.
 
-The cache key includes tenant, channel, projection key/revision, schema version, and compound log cursor. Chunks are canonical JSON addressed by SHA-256. A manifest expires and may carry an opaque signed delivery token. Adapters authorize before resolving tenant/projection identity, and the provider validates the token again for every chunk.
+The cache key includes tenant, channel, projection key/revision, schema version, and compound log cursor.
+Concurrent requests on one TypeScript `SnapshotPackService` instance share
+one generation attempt when those fields match. Each request still reads its
+own source to resolve the current snapshot identity. Chunks are canonical JSON addressed by SHA-256. A manifest expires and may carry an opaque signed delivery token. Adapters authorize before resolving tenant/projection identity, and the provider validates the token again for every chunk.
 
 In Spring, a refreshed manifest can share unchanged chunks with an earlier, still-valid manifest. Each generation keeps its own delivery grant and expiry. Snapshot requests prune expired grants and release chunks once their final grant expires. HTTP caches revalidate responses at the chunk endpoint, which checks the current projection revision and the delivery grant before returning the chunk or allowing cached bytes to be reused.
 
@@ -68,7 +71,9 @@ engine.start();
 
 Working sets supply tenant, projection and schema from their descriptors.
 Static channels take `tenantId` from the snapshot pack config, as a string or a
-resolver called with the channel. Configure the manifest and chunk endpoints
+resolver called with the channel. Use a separate `dbName` for each
+authenticated account and tenant, and use a new projection revision whenever
+the visible data or its schema changes. Configure the manifest and chunk endpoints
 before enabling this option. If a pack fails, the cycle reports an error and
 can retry with the same cache. The ordinary checkpoint path stays available to
 clients using `checkpoint` without `snapshotPack`.
