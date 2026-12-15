@@ -128,6 +128,8 @@ export class MemorySnapshotPackStore implements SnapshotPackStore {
 }
 
 export class SnapshotPackService<TContext> {
+  private readonly pending = new Map<string, Promise<SnapshotPackManifest>>();
+
   constructor(
     private readonly source: SnapshotPackSource<TContext>,
     private readonly store: SnapshotPackStore,
@@ -146,10 +148,23 @@ export class SnapshotPackService<TContext> {
       throughCursor: snapshot.throughCursor,
     };
     const cacheKey = snapshotPackCacheKey(completeIdentity);
+    const pending = this.pending.get(cacheKey);
+    if (pending) return pending;
+    const manifest = this.loadOrBuild(cacheKey, completeIdentity, snapshot)
+      .finally(() => { this.pending.delete(cacheKey); });
+    this.pending.set(cacheKey, manifest);
+    return manifest;
+  }
+
+  private async loadOrBuild(
+    cacheKey: string,
+    identity: SnapshotPackIdentity,
+    snapshot: SnapshotPackPayload,
+  ): Promise<SnapshotPackManifest> {
     const cached = await this.store.getManifest(cacheKey);
     const version = this.options.protocolVersion ?? SNAPSHOT_PACK_PROTOCOL_VERSION;
     if (cached?.protocolVersion === version && Date.parse(cached.expiresAt) > Date.now()) return cached;
-    const pack = await buildSnapshotPack(completeIdentity, snapshot, this.options);
+    const pack = await buildSnapshotPack(identity, snapshot, this.options);
     await this.store.put(pack);
     return pack.manifest;
   }
