@@ -706,7 +706,9 @@ export class SyncEngine {
       && entry.descriptor.channel === descriptor.channel
       && (entry.descriptor.tenantId !== descriptor.tenantId
         || entry.descriptor.projectionKey !== descriptor.projectionKey
-        || entry.descriptor.projectionRevision !== descriptor.projectionRevision));
+        || entry.descriptor.projectionRevision !== descriptor.projectionRevision
+        || (this.config.checkpoint?.snapshotPack !== undefined
+          && entry.descriptor.schemaVersion !== descriptor.schemaVersion)));
     if (conflict) throw new Error(`Working set channel ${descriptor.channel} has a conflicting projection identity`);
   }
 

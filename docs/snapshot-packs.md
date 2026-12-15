@@ -66,7 +66,9 @@ engine.start();
 
 Working sets supply tenant, projection and schema from their descriptors.
 Static channels take `tenantId` from the snapshot pack config, as a string or a
-resolver called with the channel. Configure the manifest and chunk endpoints
+resolver called with the channel. Use a separate `dbName` for each
+authenticated account and tenant, and use a new projection revision whenever
+the visible data or its schema changes. Configure the manifest and chunk endpoints
 before enabling this option. If a pack fails, the cycle reports an error and
 can retry with the same cache. The ordinary checkpoint path stays available to
 clients using `checkpoint` without `snapshotPack`.
