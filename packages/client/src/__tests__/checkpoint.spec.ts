@@ -6,9 +6,10 @@ import {
   applyMutationPage,
   computeCheckpointChecksum,
   installCheckpoint,
+  SyncEngine,
   type CheckpointEnvelope,
 } from '../index';
-import { enqueue } from '../outbox';
+import { enqueue, markSynced } from '../outbox';
 import { policyApply } from '../policies';
 
 let db: MaayoDatabase;
@@ -345,6 +346,67 @@ describe('checkpoint install', () => {
       supportedProtocolVersion: 1 as const, supportedSchemaVersion: '1',
       replaceEntityTypes: ['Student'], metaTable: '_syncmeta',
     })).rejects.toThrow(/checksum/i);
+    expect(await db.table('Student').count()).toBe(0);
+  });
+});
+
+describe('checkpoint storage configuration', () => {
+  const config = {
+    expectedChannel: 'org:1',
+    expectedProjectionKey: 'role:teacher:v3',
+    supportedSchemaVersion: '1',
+  };
+
+  it('keeps a custom policy metadata table out of checkpoint replacement', () => {
+    expect(() => new SyncEngine({
+      dbName: crypto.randomUUID(),
+      baseUrl: 'http://test',
+      channels: [],
+      tables: { Student: 'id', PolicyState: 'key' },
+      applyMutation: policyApply({ policyFor: () => 'LWW', metaTable: 'PolicyState' }),
+      checkpoint: {
+        projectionKey: 'role:teacher:v3',
+        supportedSchemaVersion: '1',
+        replaceEntityTypes: ['Student', 'PolicyState'],
+      },
+    })).toThrow(/replica entity table/);
+  });
+
+  it('keeps an invalid checkpoint metadata declaration from advancing the cursor', async () => {
+    const envelope = await checkpoint({
+      mergeMetadata: [{ entityType: 'Enrollment', entityId: 'e-1', value: {} }],
+    });
+    await expect(installCheckpoint(db, envelope, {
+      ...config, replaceEntityTypes: ['Student'], metaTable: '_syncmeta',
+    })).rejects.toThrow(/metadata type is not configured/);
+    expect(await db._cursors.get('org:1')).toBeUndefined();
+    expect(await db.table('Student').count()).toBe(0);
+  });
+
+  it.each([0, 1, Infinity])('preserves the local receipt when installing checkpoint history with limit %s', async (limit) => {
+    const row = await enqueue(db, {
+      channel: 'org:1', entityType: 'Student', entityId: 's-1',
+      op: 'CREATE', payload: { name: 'Ada' }, authorIdentityId: 'u1',
+    });
+    const receivedAt = '2026-09-02T00:00:00.000Z';
+    await markSynced(db, [row.id], receivedAt);
+    const remote = mutation({ id: 'm-other', entityId: 's-2' });
+    const envelope = await checkpoint({ remoteHistory: [remote, row] });
+
+    await installCheckpoint(db, envelope, {
+      ...config, replaceEntityTypes: ['Student'], remoteHistoryLimit: limit,
+    });
+
+    expect(await db._history.get(row.id)).toMatchObject({ source: 'local', receivedAt });
+    if (limit === 0) expect(await db._history.get(remote.id)).toBeUndefined();
+    else expect(await db._history.get(remote.id)).toMatchObject({ source: 'remote' });
+  });
+
+  it('requires entity tables and merge metadata to be configured separately', async () => {
+    const envelope = await checkpoint();
+    await expect(installCheckpoint(db, envelope, {
+      ...config, replaceEntityTypes: ['Student', '_syncmeta'], metaTable: '_syncmeta',
+    })).rejects.toThrow(/replica entity table/);
     expect(await db.table('Student').count()).toBe(0);
   });
 });

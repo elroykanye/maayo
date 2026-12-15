@@ -7,8 +7,9 @@ import type {
 } from '@maayo/protocol';
 import type { Table } from 'dexie';
 import {
-  assertReplicaGeneration, isRetiredProjection, readReplicaGeneration, ReplicaChangedError, type CursorRow, type HistoryRow,
-  type LwwWinnerRow, type MaayoDatabase, type ReplicaGeneration,
+  assertNotInternalStore, assertReplicaGeneration, excludeLocalHistory, isReplicaEntityTable,
+  isRetiredProjection, normalizeRemoteHistoryLimit, readReplicaGeneration, ReplicaChangedError,
+  type CursorRow, type HistoryRow, type LwwWinnerRow, type MaayoDatabase, type ReplicaGeneration,
 } from './database';
 
 export const CHECKPOINT_PROTOCOL_VERSION = 1 as const;
@@ -110,10 +111,16 @@ async function installCheckpointChunksCore(
   const metrics: VerifiedCheckpointInstallMetric[] = [];
   let phaseStarted = nowMs();
 
+  validateCheckpointTables(options.replaceEntityTypes, options.metaTable);
   const replaceEntityTypes = new Set(options.replaceEntityTypes);
   const incomingOwnedRows: string[] = [];
   const incomingEntityTypes = new Set<string>();
   for (const chunk of chunks) {
+    for (const metadata of chunk.mergeMetadata) {
+      if (!replaceEntityTypes.has(metadata.entityType)) {
+        throw new Error(`Checkpoint metadata type is not configured for replacement: ${metadata.entityType}`);
+      }
+    }
     for (const row of chunk.rows) {
       if (!replaceEntityTypes.has(row.entityType)) {
         throw new Error(`Checkpoint entity type is not configured for replacement: ${row.entityType}`);
@@ -243,6 +250,19 @@ function nowMs(): number {
   return globalThis.performance?.now() ?? Date.now();
 }
 
+export function validateCheckpointTables(
+  entityTypes: readonly string[],
+  metaTable: string | undefined,
+  policyMetaTable?: string,
+): void {
+  if (metaTable !== undefined) assertNotInternalStore(metaTable);
+  for (const entityType of entityTypes) {
+    if (!isReplicaEntityTable(entityType, [metaTable, policyMetaTable])) {
+      throw new Error(`Cannot configure ${entityType} as a replica entity table`);
+    }
+  }
+}
+
 /** Remove a working set or reset a changed authorization projection, preserving the local outbox. */
 export async function evictCheckpointChannel(
   db: MaayoDatabase,
@@ -251,6 +271,7 @@ export async function evictCheckpointChannel(
   metaTableName?: string,
   projectionChange?: { key: string; revision?: string; generation: ReplicaGeneration },
 ): Promise<void> {
+  validateCheckpointTables(replaceEntityTypes, metaTableName);
   const tables = new Map<string, Table<Record<string, unknown>, string>>();
   for (const entityType of replaceEntityTypes) tables.set(entityType, db.table(entityType));
   const metaTable = metaTableName
@@ -498,12 +519,9 @@ async function replaceRemoteHistory(
     .filter((row) => row.source === 'remote' && row.channel === channel)
     .map((row) => row.id);
   if (remoteIds.length > 0) await db._history.bulkDelete(remoteIds);
-  const limit = requestedLimit === Infinity
-    ? Infinity
-    : Math.max(0, Math.floor(requestedLimit ?? 500));
-  const mutations = limit === Infinity
-    ? (remoteHistory ?? [])
-    : (remoteHistory ?? []).slice(-limit);
+  const limit = normalizeRemoteHistoryLimit(requestedLimit);
+  if (limit === 0) return;
+  const mutations = excludeLocalHistory(remoteHistory ?? [], all).slice(-limit);
   const receivedAt = new Date().toISOString();
   const rows: HistoryRow[] = mutations.map((mutation) => ({ ...mutation, receivedAt, source: 'remote' }));
   if (rows.length > 0) await db._history.bulkPut(rows);
