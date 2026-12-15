@@ -82,7 +82,11 @@ Use `installSnapshotPackFromHttp()` to control when to install, or
 `installSnapshotPack()` for a custom transport. The client verifies the
 manifest before requesting chunks and caches only chunks whose content and
 size match it. A retry reuses complete chunks and downloads any missing or
-unreadable ones. If a download fails, the client cancels the other requests
+unreadable ones. `MemorySnapshotChunkCache` keeps up to 256 chunks by default
+and evicts the least recently used chunk when full. Pass a different positive
+limit to its constructor if you need a larger retry window. After stopping
+sync and waiting for it to settle, call `clear()` to discard cached chunks
+when ending a session. If a download fails, the client cancels the other requests
 from that attempt. Cache failures do not block a valid pack. The client
 installs the complete generation in one IndexedDB transaction. `_outbox`
 stays outside that transaction, so a failed activation leaves the prior
