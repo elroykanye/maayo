@@ -36,18 +36,20 @@ describe('MaayoModule HTTP boundary', () => {
     const baseUrl = await startApplication(store);
     const invalid = { ...makeMutation('01ABCDEFGHJKMNPQRSTVWXYZA7'), payload: '[]' };
     const absentDate = { ...makeMutation('01ABCDEFGHJKMNPQRSTVWXYZA8'), clientTs: '2026-02-30T00:00:00Z' };
+    const tooLong = { ...makeMutation('01ABCDEFGHJKMNPQRSTVWXYZAC'), entityId: 'x'.repeat(256) };
     const valid = makeMutation('01ABCDEFGHJKMNPQRSTVWXYZA9');
     const deletion = { ...makeMutation('01ABCDEFGHJKMNPQRSTVWXYZAA'), op: 'DELETE' as const, payload: '' };
 
-    const response = await postMutations(baseUrl, [invalid, absentDate, valid, { ...deletion, parentIds: undefined }]);
+    const response = await postMutations(baseUrl, [invalid, absentDate, tooLong, valid, { ...deletion, payload: undefined, parentIds: undefined }]);
 
     expect(response.body.rejected).toMatchObject([
       { id: invalid.id, code: 'invalid_payload' },
       { id: absentDate.id, code: 'invalid_mutation' },
+      { id: tooLong.id, code: 'invalid_mutation' },
     ]);
     expect(response.body.accepted.map(({ id }) => id)).toEqual([valid.id, deletion.id]);
     expect([...store.persisted.keys()]).toEqual([valid.id, deletion.id]);
-    expect(store.persisted.get(deletion.id)?.mutation.parentIds).toEqual([]);
+    expect(store.persisted.get(deletion.id)?.mutation).toMatchObject({ parentIds: [], payload: '{}' });
   });
 
   it('returns 400 before persistence when a row has no string ID', async () => {

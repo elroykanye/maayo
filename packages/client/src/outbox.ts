@@ -18,13 +18,14 @@ export interface EnqueueOptions {
 }
 
 export async function enqueue(db: MaayoDatabase, opts: EnqueueOptions): Promise<OutboxRow> {
+  const payload = JSON.stringify(opts.payload);
   const row: OutboxRow = {
     id: ulid(),
     channel: opts.channel,
     entityType: opts.entityType,
     entityId: opts.entityId,
     op: opts.op,
-    payload: JSON.stringify(opts.payload),
+    payload: opts.op === 'DELETE' ? payload ?? '{}' : payload,
     authorIdentityId: opts.authorIdentityId,
     deviceId: deviceId(),
     clientTs: new Date().toISOString(),

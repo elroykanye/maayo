@@ -24,7 +24,9 @@ export function validateMutation(row: MutationCandidate): MutationValidation {
   if (!row.id.trim()) return reject('id is required');
   if (row.id.length > 26) return reject('id must be at most 26 characters');
   for (const field of requiredTextFields) {
-    if (!isNonBlankString(row[field])) return reject(`${field} is required`);
+    const value = row[field];
+    if (!isNonBlankString(value)) return reject(`${field} is required`);
+    if (value.length > 255) return reject(`${field} must be at most 255 characters`);
   }
   if (typeof row.op !== 'string' || !operations.has(row.op)) return reject('op is not supported');
   if (typeof row.clientTs !== 'string' || !validTimestamp(row.clientTs)) {
@@ -32,10 +34,11 @@ export function validateMutation(row: MutationCandidate): MutationValidation {
   }
   const parentIds = row.parentIds === undefined ? [] : row.parentIds;
   if (!Array.isArray(parentIds) || !parentIds.every(isNonBlankString)) return reject('parentIds must contain non-blank strings');
-  if (typeof row.payload !== 'string' || !validPayload(row.payload, row.op === 'DELETE')) {
+  const payload = row.op === 'DELETE' && row.payload === undefined ? '{}' : row.payload;
+  if (typeof payload !== 'string' || !validPayload(payload, row.op === 'DELETE')) {
     return reject('payload must encode a JSON object or be empty for DELETE', INVALID_MUTATION_PAYLOAD);
   }
-  return { mutation: { ...row, parentIds } as unknown as Mutation };
+  return { mutation: { ...row, payload, parentIds } as unknown as Mutation };
 }
 
 function validTimestamp(value: string): boolean {

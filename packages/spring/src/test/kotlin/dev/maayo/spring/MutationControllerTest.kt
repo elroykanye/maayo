@@ -49,14 +49,15 @@ class MutationControllerTest {
         )).build()
         val invalid = mutation("01HTEST0000000000000000060").copy(payload = "[]")
         val invalidDate = mutation("01HTEST0000000000000000061").copy(clientTs = "2026-02-30T00:00:00Z")
+        val tooLong = mutation("01HTEST0000000000000000065").copy(entityId = "x".repeat(256))
         val valid = mutation("01HTEST0000000000000000062")
         val deletion = mutation("01HTEST0000000000000000063").copy(op = "DELETE", payload = "")
         val mapper = jacksonObjectMapper()
 
         mvc.post("/sync/mutations") {
             contentType = MediaType.APPLICATION_JSON
-            val legacyDelete = mapper.valueToTree<ObjectNode>(deletion).apply { remove("parentIds") }
-            content = mapper.writeValueAsString(mapOf("mutations" to listOf(invalid, invalidDate, valid, legacyDelete)))
+            val legacyDelete = mapper.valueToTree<ObjectNode>(deletion).apply { remove(listOf("parentIds", "payload")) }
+            content = mapper.writeValueAsString(mapOf("mutations" to listOf(invalid, invalidDate, tooLong, valid, legacyDelete)))
         }.andExpect {
             status { isOk() }
             jsonPath("$.accepted.length()") { value(2) }
@@ -65,8 +66,10 @@ class MutationControllerTest {
             jsonPath("$.rejected[0].code") { value("invalid_payload") }
             jsonPath("$.rejected[1].id") { value(invalidDate.id) }
             jsonPath("$.rejected[1].code") { value("invalid_mutation") }
+            jsonPath("$.rejected[2].id") { value(tooLong.id) }
+            jsonPath("$.rejected[2].code") { value("invalid_mutation") }
         }
-        assertEquals(listOf(valid, deletion), saved)
+        assertEquals(listOf(valid, deletion.copy(payload = "{}")), saved)
 
         mvc.post("/sync/mutations") {
             contentType = MediaType.APPLICATION_JSON
@@ -75,7 +78,7 @@ class MutationControllerTest {
                 mapOf("channel" to "org:test"),
             )))
         }.andExpect { status { isBadRequest() } }
-        assertEquals(listOf(valid, deletion), saved)
+        assertEquals(listOf(valid, deletion.copy(payload = "{}")), saved)
     }
 
     private fun recordingRepository(saved: MutableList<Mutation>) = object : MaayoRepository {

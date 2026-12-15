@@ -28,7 +28,9 @@ internal object MutationValidation {
         if (id.isBlank()) return invalid("id is required")
         if (id.length > 26) return invalid("id must be at most 26 characters")
         for (field in requiredText) {
-            if (row.get(field)?.textValue().isNullOrBlank()) return invalid("$field is required")
+            val value = row.get(field)?.textValue()
+            if (value.isNullOrBlank()) return invalid("$field is required")
+            if (value.length > 255) return invalid("$field must be at most 255 characters")
         }
         val op = row.get("op")?.textValue()
         if (op !in operations) return invalid("op is not supported")
@@ -39,7 +41,7 @@ internal object MutationValidation {
         if (parents != null && (!parents.isArray || parents.any { it.textValue().isNullOrBlank() })) {
             return invalid("parentIds must contain non-blank strings")
         }
-        val payload = row.get("payload")?.textValue()
+        val payload = if (op == "DELETE" && !row.has("payload")) "{}" else row.get("payload")?.textValue()
         if (payload == null || !validPayload(payload, op == "DELETE")) {
             return invalid("payload must encode a JSON object or be empty for DELETE", "invalid_payload")
         }
@@ -52,7 +54,7 @@ internal object MutationValidation {
         entityType = row.get("entityType").textValue(),
         entityId = row.get("entityId").textValue(),
         op = row.get("op").textValue(),
-        payload = row.get("payload").textValue(),
+        payload = row.get("payload")?.textValue() ?: "{}",
         authorIdentityId = row.get("authorIdentityId").textValue(),
         deviceId = row.get("deviceId").textValue(),
         clientTs = row.get("clientTs").textValue(),
