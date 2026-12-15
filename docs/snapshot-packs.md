@@ -152,5 +152,12 @@ three pages. The first new mutation shares the snapshot's receipt timestamp
 and is ordered by its mutation ID. The snapshot's merge metadata keeps that
 older edit from overwriting the installed row.
 
+The same test then archives the snapshot's covered mutations in H2 and starts
+a fresh browser replica with a cursor before the retained floor. Spring returns
+`409 CHECKPOINT_REQUIRED`. When its first replacement checkpoint is temporarily
+unavailable, the client keeps the previous replica, cursor, and push receipt.
+The next sync requests an unconditional v2 checkpoint, tails from its compound
+cursor, and keeps the original receipt without resending the acknowledged edit.
+
 Set `MAAYO_CHROME_PATH` if Chromium is installed under a different name. The
 Spring CI job runs this task separately from the ordinary Spring suite.
