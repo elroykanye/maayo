@@ -7,7 +7,7 @@ import type {
   Cursor,
   Mutation,
 } from '@maayo/protocol';
-import type { Table } from 'dexie';
+import type { Table, Transaction } from 'dexie';
 import {
   assertNotInternalStore, assertReplicaGeneration, excludeLocalHistory, isReplicaEntityTable,
   isRetiredProjection, normalizeRemoteHistoryLimit, readReplicaGeneration, ReplicaChangedError,
@@ -25,6 +25,8 @@ export type CheckpointEnvelope = ProtocolCheckpointEnvelope & {
 export interface CheckpointInstallOptions {
   /** @internal */
   expectedGeneration?: ReplicaGeneration;
+  /** Cancel the install and roll back an unfinished activation. */
+  signal?: AbortSignal;
   expectedChannel: string;
   expectedProjectionKey: string;
   expectedProjectionRevision?: string;
@@ -79,6 +81,7 @@ export async function installCheckpoint(
   envelope: CheckpointEnvelope,
   options: CheckpointInstallOptions,
 ): Promise<void> {
+  options.signal?.throwIfAborted();
   const expectedGeneration = options.expectedGeneration ?? await readReplicaGeneration(db, options.expectedChannel);
   await validateCheckpoint(envelope, options);
 
@@ -151,7 +154,24 @@ async function installCheckpointChunksCore(
   metrics.push({ phase: 'plan', durationMs: nowMs() - phaseStarted });
 
   const commitStarted = nowMs();
-  await db.transaction('rw', transactionTables, async () => {
+  const { signal } = options;
+  let activeTransaction: Transaction | undefined;
+  let abortedTransaction = false;
+  const abort = () => {
+    if (!activeTransaction?.active) return;
+    try {
+      activeTransaction.idbtrans.abort();
+      abortedTransaction = true;
+    } catch (error) {
+      // IndexedDB may have committed before Dexie receives its completion event.
+      if (!(error instanceof DOMException) || error.name !== 'InvalidStateError') throw error;
+    }
+  };
+  signal?.throwIfAborted();
+  signal?.addEventListener('abort', abort, { once: true });
+  const activation = db.transaction('rw', transactionTables, async (transaction) => {
+    activeTransaction = transaction;
+    signal?.throwIfAborted();
     const currentCursor = await db._cursors.get(header.channel);
     assertReplicaGeneration(currentCursor, options.expectedGeneration);
     if (isRetiredProjection(currentCursor, header.projectionKey, header.projectionRevision)) {
@@ -245,6 +265,14 @@ async function installCheckpointChunksCore(
     });
     metrics.push({ phase: 'cursor', durationMs: nowMs() - phaseStarted });
   });
+  try {
+    await activation;
+  } catch (error) {
+    if (abortedTransaction) signal?.throwIfAborted();
+    throw error;
+  } finally {
+    signal?.removeEventListener('abort', abort);
+  }
   metrics.push({ phase: 'commit', durationMs: nowMs() - commitStarted });
   return metrics;
 }
