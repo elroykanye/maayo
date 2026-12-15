@@ -277,7 +277,7 @@ function losesToExisting(
   mutation: Pick<Mutation, 'clientTs' | 'deviceId' | 'id'>,
   winner: Pick<Mutation, 'clientTs' | 'deviceId' | 'id'> | undefined,
 ): boolean {
-  const existingTs = String(row['updatedAt'] ?? row['deletedAt'] ?? '');
+  const existingTs = String(row['updatedAt'] ?? row['deletedAt'] ?? winner?.clientTs ?? '');
   if (incomingTs < existingTs) return true;
   return incomingTs === existingTs && Boolean(winner && compareMutation(mutation, winner) <= 0);
 }
