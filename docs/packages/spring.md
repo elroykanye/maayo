@@ -173,6 +173,13 @@ constraint or index, including `maayoId` in the MongoDB example. The JPA reposit
 insert in an isolated transaction, reads committed winners after a uniqueness conflict, and retries
 only remaining IDs. Unrelated persistence failures remain visible.
 
+For an application-owned database effect, use a custom `MaayoRepository` that stores the
+mutation ID and receipt and updates the application state in the same transaction. Apply the
+effect only when the ID is newly inserted. On retry, read the original receipt from the database.
+The built-in JPA repository commits its log inserts in a separate transaction, so an application
+transaction around a call to it does not couple an application write to that insert.
+[PostgreSQL fixture](../../packages/spring/src/test/kotlin/dev/maayo/spring/PostgresBusinessEffectIntegrationTest.kt)
+
 ---
 
 ## `ChannelAuthorizer`
