@@ -4,7 +4,7 @@ cd -- "$(dirname -- "$0")"
 root=$PWD
 [[ ${RUNNER_ENVIRONMENT:-} == github-hosted && ${GITHUB_ACTIONS:-} == true &&
    ${GITHUB_REPOSITORY:-} == elroykanye/maayo && ${GITHUB_RUN_ATTEMPT:-} == 1 &&
-   ${GITHUB_REF:-} == refs/heads/verification/spring-040-functional-matrix ]]
+   ${GITHUB_REF:-} == refs/heads/verification/spring-040-functional-matrix-replacement ]]
 [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
 [[ ! -e receipts && ! -e state && ! -e consumer/build ]]
 mkdir receipts
@@ -43,7 +43,8 @@ port=$(docker port "$id" 5432/tcp)
 [[ "$port" =~ ^127\.0\.0\.1:[0-9]+$ ]]
 docker exec "$id" createdb -U postgres -T template0 --locale=C maayo_m3
 docker exec "$id" psql -XAt -U postgres -d maayo_m3 \
-  -c "select current_database(), current_setting('server_version_num'), current_setting('lc_collate')" > receipts/postgresql-identity.txt
+  -c "select current_database(), current_setting('server_version_num'), datcollate
+      from pg_catalog.pg_database where datname = current_database()" > receipts/postgresql-identity.txt
 rg -Fxq 'maayo_m3|160016|C' receipts/postgresql-identity.txt
 mkdir -p state/gradle-home state/user-dir state/tmp
 vmstat -y -w -t 1 > receipts/vmstat.txt &
