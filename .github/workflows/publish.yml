@@ -34,6 +34,10 @@ jobs:
           persist-credentials: false
       - name: Check fail-closed controls on synthetic artifacts
         run: python3 -B scripts/release/test-promote.py
+      - name: Check read-only access to GitHub approval history
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: test "$(gh api "repos/elroykanye/maayo/actions/runs/$GITHUB_RUN_ID/approvals" --jq type)" = array
       - name: Check manifest and source ancestry
         id: manifest
         run: python3 scripts/release/promote.py parameters >> "$GITHUB_OUTPUT"
@@ -95,6 +99,7 @@ jobs:
           java-version: 17
       - name: Reverify and upload the reviewed files
         env:
+          GH_TOKEN: ${{ github.token }}
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           python3 scripts/release/promote.py publish \

@@ -203,12 +203,36 @@ def verify_local_maven(files, target, version):
     print("Local Maven transfer preserved the original JAR, POM and module bytes")
 
 
+def verify_release_review(reviews, actors):
+    require(isinstance(reviews, list), "Invalid release approval response")
+    actors = {actor.casefold() for actor in actors}
+    release_reviews = [
+        review for review in reviews
+        if any(environment["name"] == "release" for environment in review["environments"])
+    ]
+    require(not any(review["state"] == "rejected" for review in release_reviews),
+            "Release environment review was rejected")
+    require(any(
+        review["state"] == "approved" and review["user"]["type"] == "User"
+        and review["user"]["login"] and review["user"]["login"].casefold() not in actors
+        for review in release_reviews
+    ), "Release requires a recorded approval from a different GitHub user")
+
+
 def require_publish_approval(manifest):
     require(manifest["approvedForPublish"] is True, "Reviewed manifest still holds publication")
     require(os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch", "Publication must be manually dispatched")
     tag = f"refs/tags/v{manifest['version']}"
     require(os.environ.get("GITHUB_REF") == tag and git("rev-parse", tag + "^{}").strip() == git("rev-parse", "HEAD").strip(),
             "Publication requires the exact reviewed checkout at its version tag")
+    require(os.environ.get("GITHUB_RUN_ATTEMPT") == "1", "Publication requires a fresh dispatch and approval")
+    run_id = os.environ["GITHUB_RUN_ID"]
+    require(re.fullmatch("[1-9][0-9]*", run_id), "Invalid publication run ID")
+    actors = [os.environ[key] for key in ("GITHUB_ACTOR", "GITHUB_TRIGGERING_ACTOR")]
+    require(all(actors), "Publication actor is missing")
+    endpoint = f"repos/{REPO}/actions/runs/{run_id}/approvals"
+    reviews = json.loads(run("gh", "api", endpoint, stdout=subprocess.PIPE).stdout)
+    verify_release_review(reviews, actors)
 
 
 def main():

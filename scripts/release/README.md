@@ -18,7 +18,10 @@ Actual promotion requires the reviewed manifest to permit publication, an explic
 manual dispatch on the matching version tag, and the release environment. Confirm
 that this environment requires an authenticated reviewer and that the npm trusted
 publishers and GitHub Packages repository permissions are configured before lifting
-the manifest hold. The workflow re-verifies the entire artifact set before its first
+the manifest hold. Before uploading, the promotion command independently requires
+an authenticated approval for the current run's `release` environment from a user
+other than the dispatcher. A fresh dispatch is required because the review history
+is keyed by run ID across attempts. The workflow re-verifies the entire artifact set before its first
 upload and passes the retained tarballs and Maven files directly to the registry
 clients. Any missing or changed artifact stops the workflow. Registry-generated
 checksums and Maven repository index metadata are transport metadata.

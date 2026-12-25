@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from promote import ARTIFACT, PACKAGES, require_publish_approval, sha256, verify_archive_metadata, verify_inputs, verify_qualification
+from promote import ARTIFACT, PACKAGES, require_publish_approval, sha256, verify_archive_metadata, verify_inputs, verify_qualification, verify_release_review
 
 
 class ReleaseGateTest(unittest.TestCase):
@@ -97,6 +97,31 @@ class ReleaseGateTest(unittest.TestCase):
             verify_qualification(self.manifest, {**run, "conclusion": "failure"}, artifacts)
         with self.assertRaisesRegex(ValueError, "receipt mismatch"):
             verify_qualification(self.manifest, run, {"artifacts": [{**receipt, "digest": "bad"}]})
+
+    def test_release_review_rejects_missing_or_wrong_approval(self):
+        approved = {"state": "approved", "environments": [{"name": "release"}],
+                    "user": {"login": "reviewer", "type": "User"}}
+        actors = ["initiator", "trigger"]
+        verify_release_review([approved], actors)
+        for reviews in (
+            [],
+            [{**approved, "environments": [{"name": "staging"}]}],
+            [{**approved, "user": {"login": "Initiator", "type": "User"}}],
+            [{**approved, "user": {"login": "trigger", "type": "User"}}],
+            [{**approved, "user": {"login": "robot", "type": "Bot"}}],
+            [approved, {**approved, "state": "rejected"}],
+        ):
+            with self.subTest(reviews=reviews), self.assertRaises(ValueError):
+                verify_release_review(reviews, actors)
+
+    def test_rerun_stops_before_reading_approval_history(self):
+        self.manifest["approvedForPublish"] = True
+        env = {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/tags/v0.4.0",
+               "GITHUB_RUN_ATTEMPT": "2"}
+        with patch.dict("os.environ", env), patch("promote.git", return_value=b"same"), patch("promote.run") as command:
+            with self.assertRaisesRegex(ValueError, "fresh dispatch"):
+                require_publish_approval(self.manifest)
+            command.assert_not_called()
 
     def test_publication_requires_explicit_approval(self):
         with patch.dict("os.environ", {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/tags/v0.4.0"}):
