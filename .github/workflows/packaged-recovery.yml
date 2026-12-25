@@ -31,6 +31,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
           persist-credentials: false
       - name: Verify fixture checkout
         env:
@@ -55,7 +56,7 @@ jobs:
           version: latest
       - name: Build the exact corrected client and protocol
         run: |
-          git diff --exit-code eb284b13b7a3ac393d2768c855aa42f7640a494f HEAD -- packages pnpm-lock.yaml pnpm-workspace.yaml nx.json tsup.config.ts tsconfig.base.json
+          git diff --exit-code eb284b13b7a3ac393d2768c855aa42f7640a494f HEAD -- packages package.json .npmrc pnpm-lock.yaml pnpm-workspace.yaml nx.json tsup.config.ts tsconfig.base.json
           pnpm install --frozen-lockfile
           pnpm build:client
       - name: Compare retained and corrected clients against actual PostgreSQL replay
