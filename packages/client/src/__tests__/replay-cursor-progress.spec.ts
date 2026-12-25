@@ -18,7 +18,6 @@ describe('replay cursor progress', () => {
   it.each([
     ['the same instant with a different spelling', { ...previous, lastReceivedAt: '2026-12-01T01:00:00.000001+01:00' }],
     ['an earlier instant', { ...next, lastReceivedAt: '2026-12-01T00:00:00Z' }],
-    ['an earlier ID at a tied instant', { ...previous, lastMutationId: 'm-1' }],
     ['an incomplete cursor', { ...next, lastReceivedAt: null }],
   ] as const)('preserves local state if a continuing page returns %s', async (_case, cursor) => {
     const db = openDatabase(crypto.randomUUID(), { Student: 'id' });
@@ -56,18 +55,47 @@ describe('replay cursor progress', () => {
     }
   });
 
-  it('accepts an advancing tied ID and an unchanged terminal cursor', async () => {
+  it('accepts the server’s tied ID order and an unchanged terminal cursor', async () => {
+    const oldCursor = { ...previous, lastMutationId: '\uE000' };
+    const serverCursor = { ...previous, lastMutationId: '\u{10000}' };
     const db = openDatabase(crypto.randomUUID(), { Student: 'id' });
     vi.stubGlobal('fetch', vi.fn<typeof fetch>()
-      .mockResolvedValueOnce(Response.json({ channel, mutations: [mutation], cursor: next, hasMore: true }))
-      .mockResolvedValueOnce(Response.json({ channel, mutations: [], cursor: next, hasMore: false })));
+      .mockResolvedValueOnce(Response.json({
+        channel, mutations: [{ ...mutation, id: serverCursor.lastMutationId }], cursor: serverCursor, hasMore: true,
+      }))
+      .mockResolvedValueOnce(Response.json({ channel, mutations: [], cursor: serverCursor, hasMore: false })));
     try {
-      await db._cursors.put({ channel, ...previous });
-      await expect(pull(db, request)).resolves.toMatchObject({ cursor: next, hasMore: true });
-      await expect(pull(db, request)).resolves.toMatchObject({ cursor: next, hasMore: false });
+      await db._cursors.put({ channel, ...oldCursor });
+      await expect(pull(db, request)).resolves.toMatchObject({ cursor: serverCursor, hasMore: true });
+      await expect(pull(db, request)).resolves.toMatchObject({ cursor: serverCursor, hasMore: false });
       expect(await db.table('Student').get('s-1')).toMatchObject({ name: 'New' });
     } finally {
       await db.delete();
+    }
+  });
+
+  it('rejects a tied cursor cycle before applying the repeated page', async () => {
+    vi.stubGlobal('navigator', { onLine: true });
+    const fetcher = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ channel, mutations: [mutation], cursor: next, hasMore: true }))
+      .mockResolvedValueOnce(Response.json({
+        channel, mutations: [{ ...mutation, id: previous.lastMutationId, entityId: 'skipped' }],
+        cursor: { ...previous, lastReceivedAt: '2026-12-01T01:00:00.000001+01:00' }, hasMore: true,
+      }))
+      .mockRejectedValue(new Error('Unexpected extra pull'));
+    vi.stubGlobal('fetch', fetcher);
+    const engine = new SyncEngine({ baseUrl: request.baseUrl, channels: [channel], dbName: crypto.randomUUID(),
+      tables: { Student: 'id' } });
+    try {
+      await engine.db._cursors.put({ channel, ...previous });
+      await engine.sync();
+      expect(engine.status).toBe('error');
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      expect(await engine.db._cursors.get(channel)).toMatchObject(next);
+      expect(await engine.db.table('Student').get('skipped')).toBeUndefined();
+    } finally {
+      engine.stop();
+      await engine.db.delete();
     }
   });
 

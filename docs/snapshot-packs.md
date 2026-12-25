@@ -130,7 +130,9 @@ Endpoints are `GET /sync/snapshot-packs/manifest?channel=...` and `GET /sync/sna
 
 ## Migration
 
-1. Upgrade protocol to `0.3.3`, client to `0.3.5`, Express/Nest to `0.3.3`, or Spring to `0.3.3`.
+1. Upgrade the consuming client and protocol to `0.4.0` before enabling Spring's version 2 packs.
+   Use the `0.4.0` Spring, Express or Nest adapter for the tested rollout. The TypeScript
+   producer can continue serving version 1 packs while clients are upgraded.
 2. Keep existing `/sync/checkpoint` configuration during rollout; replay-only and checkpoint clients remain supported.
 3. Add the snapshot source/store and tenant/projection resolvers server-side.
 4. Move screens from static `channels` to dynamic working-set calls one route or viewport at a time.
