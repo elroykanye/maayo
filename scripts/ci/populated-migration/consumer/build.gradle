@@ -1,0 +1,41 @@
+plugins { id 'java' }
+
+def phase = providers.environmentVariable('MAAYO_MIGRATION_PHASE').get()
+assert phase in ['baseline', 'cutover', 'rollback']
+def version = phase == 'cutover' ? '0.4.0' : '0.3.3'
+def inputRepository = providers.environmentVariable('MAAYO_MAVEN_ROOT').get()
+
+repositories {
+    exclusiveContent {
+        forRepository {
+            maven {
+                url = uri(inputRepository)
+                metadataSources {
+                    mavenPom()
+                    ignoreGradleMetadataRedirection()
+                }
+            }
+        }
+        filter { includeModule('dev.maayo', 'maayo-spring') }
+    }
+    mavenCentral()
+}
+
+dependencies {
+    implementation "dev.maayo:maayo-spring:$version"
+    implementation 'org.springframework.boot:spring-boot-starter-web:3.4.5'
+    implementation 'org.springframework.boot:spring-boot-starter-data-jpa:3.4.5'
+    implementation 'com.fasterxml.jackson.module:jackson-module-kotlin:2.19.0'
+    implementation 'org.jetbrains.kotlin:kotlin-reflect:2.1.21'
+    runtimeOnly 'org.postgresql:postgresql:42.7.14'
+    testImplementation 'org.springframework.boot:spring-boot-starter-test:3.4.5'
+}
+
+test {
+    useJUnitPlatform()
+    maxHeapSize = '512m'
+    inputs.property('migrationPhase', phase)
+    outputs.upToDateWhen { false }
+    systemProperty 'expected.jar', file(new File(inputRepository,
+        "dev/maayo/maayo-spring/$version/maayo-spring-$version.jar")).absolutePath
+}
