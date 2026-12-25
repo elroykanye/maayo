@@ -268,18 +268,40 @@ use the new adapter. Keep the clock row during future archival. When Hibernate c
 empty clock table in development, the first append seeds it from the current log. Existing
 cursors keep the same timestamp and mutation-ID format.
 
-Server downgrade requires its own compatibility rehearsal with the authentic prior
-adapter and retained client cursors. Pause writes and archival before switching
-binaries, keep the mutation log and replay-clock table, and keep writes paused until
-that rehearsal verifies compatibility. Older writers do not maintain the clock.
-While they write, a receipt can become visible late or fall at or below a cursor
-already served by the ordered adapter, causing existing replicas to miss rows.
+A server downgrade requires a compatibility rehearsal using the exact old binary, database
+profile and saved client cursors. On the tested Spring Boot 3.4.5 and PostgreSQL 16.16
+profile, the published Spring 0.3.3 built-in JPA adapter raised SQLSTATE `42P18` on
+HTTP replay before and after cutover, even when the old adapter had read-only database
+access. Use forward recovery with the compatible candidate on this profile. Keep writes
+and archival paused while you verify replay and the highest receipt before resuming.
+[Populated cutover and rollback evidence](https://github.com/elroykanye/maayo/actions/runs/51805833287)
 
-Before re-upgrading after any older writer has run, pause writes and archival and
-raise the clock to at least the maximum of its existing value, the highest retained
-receipt, and the highest archived receipt. This protects new appends. Check
-affected replicas for missed mutations and recover them from a verified checkpoint
-where needed. Verify deployment grants and the archive watermark before resuming.
+If the migrated database is intact, restart the same compatible binary against it. If
+you need a restore, restore into an isolated target and reconcile all accepted IDs and
+original durable receipts through the write fence before serving clients. Restoring an
+earlier checkpoint can lose acknowledgements and data that replicas already saw. Keep
+the replay clock at or above the maximum of its existing value, the highest retained
+receipt, the highest archived receipt, and the last issued receipt recorded at the
+fence. Preserve the application-owned archive floor and checkpoint separately. If any
+of those inputs or the retry policy for archived mutations is unknown, keep writes
+paused. Verify ordered continuation from a valid saved cursor and checkpoint recovery
+from an unusable cursor before resuming service.
+
+Older writers do not advance the clock. If any ran, reconcile their mutations and
+recover affected replicas from a verified checkpoint when their saved cursors may
+have skipped rows. Raising the clock protects future writes; it cannot repair those
+missed rows.
+
+The exact Spring 0.4.0 candidate passed a synthetic restart on intact PostgreSQL
+16.16 and a restore into a separate database from a backup taken with writers
+paused. Both recovered the same tied-page replay, archived checkpoint and
+replay clock. The first reopened hot-channel write landed once, one microsecond
+above the archived receipt. The archive channel stayed write-fenced throughout.
+The rehearsal covered an HTTP checkpoint response and tail replay against a
+synthetic archive. Qualify the deployment's backup, archive provider, grants
+and checkpoint behavior before production recovery.
+[Forward recovery evidence](https://github.com/elroykanye/maayo/actions/runs/51807289485/artifacts/17856802710)
+
 The cached-browser rollback test covers switching client binaries against the same
 candidate server.
 
