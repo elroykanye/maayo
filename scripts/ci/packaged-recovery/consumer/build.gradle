@@ -1,0 +1,36 @@
+plugins { id 'java' }
+
+repositories {
+    exclusiveContent {
+        forRepository {
+            maven {
+                url = uri(System.getenv('MAAYO_MAVEN_ROOT'))
+                metadataSources {
+                    mavenPom()
+                    ignoreGradleMetadataRedirection()
+                }
+            }
+        }
+        filter { includeModule('dev.maayo', 'maayo-spring') }
+    }
+    mavenCentral()
+}
+
+dependencies {
+    implementation 'dev.maayo:maayo-spring:0.4.0'
+    implementation 'org.springframework.boot:spring-boot-starter-web:3.4.5'
+    implementation 'org.springframework.boot:spring-boot-starter-data-jpa:3.4.5'
+    implementation 'com.fasterxml.jackson.module:jackson-module-kotlin:2.19.0'
+    implementation "org.jetbrains.kotlin:kotlin-reflect:2.1.21"
+    runtimeOnly 'org.postgresql:postgresql:42.7.14'
+    testImplementation 'org.springframework.boot:spring-boot-starter-test:3.4.5'
+}
+
+test {
+    useJUnitPlatform()
+    maxHeapSize = '512m'
+    // Each launcher starts a new database. A result against an earlier database
+    // or a different browser mode cannot satisfy this invocation.
+    inputs.property('fixtureDatasource', providers.environmentVariable('SPRING_DATASOURCE_URL').orElse(''))
+    systemProperty 'candidate.jar', file(new File(System.getenv('MAAYO_MAVEN_ROOT'), 'dev/maayo/maayo-spring/0.4.0/maayo-spring-0.4.0.jar')).absolutePath
+}
