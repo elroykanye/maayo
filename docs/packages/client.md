@@ -52,6 +52,7 @@ await engine.resetCursors(['org:1']); // ...or just some channels
 | `softDelete` | `boolean` | `false` | Apply pulled DELETEs as gated `{ id, deletedAt }` tombstones instead of hard deletes |
 | `applyMutation` | `ApplyMutationHook` | none | Own the merge — called per pulled mutation instead of the built-in LWW apply |
 | `onApplied` | `(mutation, outcome) => void` | none | Observer fired once per pulled mutation with its merge outcome |
+| `checkpoint` | `CheckpointSyncConfig` | none | Bootstrap and recover from an expired replay cursor. Opt in to [snapshot pack recovery](../snapshot-packs.md#automatic-bootstrap-and-retention-recovery) with `checkpoint.snapshotPack`. |
 | `onAuthError` | `(status, phase) => void` | none | Fires on a 401/403 push or pull (the engine's fetch bypasses app HTTP interceptors) |
 
 ### `SyncStatus`
@@ -134,16 +135,27 @@ const { cursor, result, hasMore } = await pull(db, {
   limit: 500,
 });
 // result.applied — number of rows written to local tables
-// result.skipped — number of rows skipped by LWW
+// result.skipped — number of changes that did not materialize a row
 ```
 
 `pull` reads the cursor from `_cursors`, fetches from `GET /sync/changes`, applies LWW to each entity table, and updates the cursor.
 
+Built-in merges expect entity payloads to decode to JSON objects. A legacy change with an unusable
+entity payload is reported as skipped through `onApplied`, allowing other changes on the same
+page to sync.
+
 The built-in merge is last-writer-wins on the effective timestamp (payload
-`updatedAt`, else `clientTs`) with a **deterministic tie-break**: equal
-timestamps compare the mutation identity `(deviceId, id)` against the current
-winner's (recovered from `_history`), so every replica picks the same winner
-regardless of arrival order. With `softDelete: true`, DELETEs write a gated
+`updatedAt`, else `clientTs`). If the stored row has neither `updatedAt` nor
+`deletedAt`, it uses the recorded winner's `clientTs`. The client recovers
+an identity from audit history when there is no recorded winner.
+Replay uses recorded materialization and remote history to decide whether a
+missing row should be restored. An acknowledged local write can add the row
+while retaining its original push receipt.
+Replay and audit history compare the instants represented by timestamps,
+including UTC offsets and up to nine fractional digits. Equal effective
+timestamps use the mutation's client instant, device ID, and mutation ID as
+tie-breakers. With
+`softDelete: true`, DELETEs write a gated
 `{ id, deletedAt }` tombstone a newer upsert can resurrect, instead of an
 unconditional hard delete.
 
@@ -171,6 +183,11 @@ operational replacement. Reopening a live name with incompatible table or migrat
 throws instead of silently reusing the wrong schema.
 
 ### Built-in tables
+
+Maayo owns the schemas for `_outbox`, `_cursors`, and `_history`. Keep them out
+of application schema and migration store declarations. Pulled changes only
+materialize entity data. Keep merge metadata in its own table outside checkpoint
+replacement lists, including when using a custom metadata table name.
 
 | Table | Key | Indexes | Description |
 |-------|-----|---------|-------------|

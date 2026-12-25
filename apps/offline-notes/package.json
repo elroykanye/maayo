@@ -1,0 +1,28 @@
+{
+  "name": "@maayo/offline-notes",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "test:browser": "node test/browser.mjs",
+    "start": "node server.mjs"
+  },
+  "nx": {
+    "targets": {
+      "test": {
+        "dependsOn": ["^build"]
+      }
+    }
+  },
+  "dependencies": {
+    "@maayo/client": "workspace:*",
+    "@maayo/express": "workspace:*",
+    "@maayo/protocol": "workspace:*",
+    "dexie": "4.4.3",
+    "express": "4.22.2"
+  }
+}

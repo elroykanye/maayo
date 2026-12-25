@@ -68,7 +68,7 @@ data class CheckpointRow(
     val deletedAt: String? = null,
     /** For LWW rows include policy=LWW, clientTs, deviceId, and mutationId so
      * clients retain deterministic tie-break state after bounded audit eviction. */
-    val mergeMetadata: Map<String, String> = emptyMap(),
+    val mergeMetadata: Map<String, Any?> = emptyMap(),
 )
 
 data class CheckpointSnapshot(

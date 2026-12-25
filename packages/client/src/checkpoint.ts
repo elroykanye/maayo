@@ -1,17 +1,20 @@
+import { canonicalJson, isCheckpointProtocolVersion, CHECKPOINT_PROTOCOL_VERSION } from '@maayo/protocol';
 import type {
   CheckpointEnvelope as ProtocolCheckpointEnvelope,
   CheckpointMaterializedRow,
   CheckpointMergeMetadata,
+  CheckpointProtocolVersion,
   Cursor,
   Mutation,
 } from '@maayo/protocol';
-import type { Table } from 'dexie';
+import type { Table, Transaction } from 'dexie';
 import {
-  assertReplicaGeneration, isRetiredProjection, readReplicaGeneration, ReplicaChangedError, type CursorRow, type HistoryRow,
-  type LwwWinnerRow, type MaayoDatabase, type ReplicaGeneration,
+  assertNotInternalStore, assertReplicaGeneration, excludeLocalHistory, isReplicaEntityTable,
+  isRetiredProjection, normalizeRemoteHistoryLimit, readReplicaGeneration, ReplicaChangedError,
+  type CursorRow, type HistoryRow, type LwwWinnerRow, type MaayoDatabase, type ReplicaGeneration,
 } from './database';
 
-export const CHECKPOINT_PROTOCOL_VERSION = 1 as const;
+export { CHECKPOINT_PROTOCOL_VERSION };
 
 export type CheckpointRow = CheckpointMaterializedRow;
 export type CheckpointEnvelope = ProtocolCheckpointEnvelope & {
@@ -22,10 +25,13 @@ export type CheckpointEnvelope = ProtocolCheckpointEnvelope & {
 export interface CheckpointInstallOptions {
   /** @internal */
   expectedGeneration?: ReplicaGeneration;
+  /** Cancel the install and roll back an unfinished activation. */
+  signal?: AbortSignal;
   expectedChannel: string;
   expectedProjectionKey: string;
   expectedProjectionRevision?: string;
-  supportedProtocolVersion?: typeof CHECKPOINT_PROTOCOL_VERSION;
+  /** Pin the version of regular checkpoint responses. Snapshot packs negotiate separately. */
+  supportedProtocolVersion?: CheckpointProtocolVersion;
   supportedSchemaVersion: string;
   /** Entity tables whose prior checkpoint materialization is replaced. */
   replaceEntityTypes: readonly string[];
@@ -36,7 +42,7 @@ export interface CheckpointInstallOptions {
 }
 
 export interface VerifiedCheckpointHeader {
-  protocolVersion: typeof CHECKPOINT_PROTOCOL_VERSION;
+  protocolVersion: CheckpointProtocolVersion;
   schemaVersion: string;
   channel: string;
   projectionKey: string;
@@ -60,7 +66,7 @@ export async function computeCheckpointChecksum(value: Omit<CheckpointEnvelope, 
   const unsigned = 'integrity' in value
     ? Object.fromEntries(Object.entries(value).filter(([key]) => key !== 'integrity'))
     : value;
-  const bytes = new TextEncoder().encode(canonicalJson(unsigned));
+  const bytes = new TextEncoder().encode(canonicalJson(unsigned, value.protocolVersion));
   const digest = await crypto.subtle.digest('SHA-256', bytes);
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
 }
@@ -75,6 +81,7 @@ export async function installCheckpoint(
   envelope: CheckpointEnvelope,
   options: CheckpointInstallOptions,
 ): Promise<void> {
+  options.signal?.throwIfAborted();
   const expectedGeneration = options.expectedGeneration ?? await readReplicaGeneration(db, options.expectedChannel);
   await validateCheckpoint(envelope, options);
 
@@ -110,10 +117,16 @@ async function installCheckpointChunksCore(
   const metrics: VerifiedCheckpointInstallMetric[] = [];
   let phaseStarted = nowMs();
 
+  validateCheckpointTables(options.replaceEntityTypes, options.metaTable);
   const replaceEntityTypes = new Set(options.replaceEntityTypes);
   const incomingOwnedRows: string[] = [];
   const incomingEntityTypes = new Set<string>();
   for (const chunk of chunks) {
+    for (const metadata of chunk.mergeMetadata) {
+      if (!replaceEntityTypes.has(metadata.entityType)) {
+        throw new Error(`Checkpoint metadata type is not configured for replacement: ${metadata.entityType}`);
+      }
+    }
     for (const row of chunk.rows) {
       if (!replaceEntityTypes.has(row.entityType)) {
         throw new Error(`Checkpoint entity type is not configured for replacement: ${row.entityType}`);
@@ -141,7 +154,24 @@ async function installCheckpointChunksCore(
   metrics.push({ phase: 'plan', durationMs: nowMs() - phaseStarted });
 
   const commitStarted = nowMs();
-  await db.transaction('rw', transactionTables, async () => {
+  const { signal } = options;
+  let activeTransaction: Transaction | undefined;
+  let abortedTransaction = false;
+  const abort = () => {
+    if (!activeTransaction?.active) return;
+    try {
+      activeTransaction.idbtrans.abort();
+      abortedTransaction = true;
+    } catch (error) {
+      // IndexedDB may have committed before Dexie receives its completion event.
+      if (!(error instanceof DOMException) || error.name !== 'InvalidStateError') throw error;
+    }
+  };
+  signal?.throwIfAborted();
+  signal?.addEventListener('abort', abort, { once: true });
+  const activation = db.transaction('rw', transactionTables, async (transaction) => {
+    activeTransaction = transaction;
+    signal?.throwIfAborted();
     const currentCursor = await db._cursors.get(header.channel);
     assertReplicaGeneration(currentCursor, options.expectedGeneration);
     if (isRetiredProjection(currentCursor, header.projectionKey, header.projectionRevision)) {
@@ -196,7 +226,7 @@ async function installCheckpointChunksCore(
     if (metaTable) {
       const otherOwnedRows = new Set(otherCursors.flatMap((cursor) => cursor.checkpointRows ?? []));
       const existingMetaKeys = clearWholeTables
-        ? await metaTable.toCollection().primaryKeys() as string[]
+        ? await metadataKeysForTables(db, metaTable, replaceEntityTypes)
         : previousOwnedRows
             .filter((key) => !otherOwnedRows.has(key))
             .map(parseCheckpointEntityKey)
@@ -235,12 +265,33 @@ async function installCheckpointChunksCore(
     });
     metrics.push({ phase: 'cursor', durationMs: nowMs() - phaseStarted });
   });
+  try {
+    await activation;
+  } catch (error) {
+    if (abortedTransaction) signal?.throwIfAborted();
+    throw error;
+  } finally {
+    signal?.removeEventListener('abort', abort);
+  }
   metrics.push({ phase: 'commit', durationMs: nowMs() - commitStarted });
   return metrics;
 }
 
 function nowMs(): number {
   return globalThis.performance?.now() ?? Date.now();
+}
+
+export function validateCheckpointTables(
+  entityTypes: readonly string[],
+  metaTable: string | undefined,
+  policyMetaTable?: string,
+): void {
+  if (metaTable !== undefined) assertNotInternalStore(metaTable);
+  for (const entityType of entityTypes) {
+    if (!isReplicaEntityTable(entityType, [metaTable, policyMetaTable])) {
+      throw new Error(`Cannot configure ${entityType} as a replica entity table`);
+    }
+  }
 }
 
 /** Remove a working set or reset a changed authorization projection, preserving the local outbox. */
@@ -251,6 +302,7 @@ export async function evictCheckpointChannel(
   metaTableName?: string,
   projectionChange?: { key: string; revision?: string; generation: ReplicaGeneration },
 ): Promise<void> {
+  validateCheckpointTables(replaceEntityTypes, metaTableName);
   const tables = new Map<string, Table<Record<string, unknown>, string>>();
   for (const entityType of replaceEntityTypes) tables.set(entityType, db.table(entityType));
   const metaTable = metaTableName
@@ -277,7 +329,10 @@ export async function evictCheckpointChannel(
       // A shared row can contain a value written by the prior projection. Legacy
       // ownership and bounded history can also miss rows entirely.
       for (const table of tables.values()) await table.clear();
-      await metaTable?.clear();
+      if (metaTable) {
+        const keys = await metadataKeysForTables(db, metaTable, new Set(replaceEntityTypes));
+        if (keys.length > 0) await metaTable.bulkDelete(keys);
+      }
       await db._history.bulkDelete(remoteHistory.map((row) => row.id));
       await db._cursors.bulkPut(otherCursors.map((row) => ({
         ...row,
@@ -363,7 +418,8 @@ function validateCheckpointHeader(
     && header.projectionRevision !== options.expectedProjectionRevision) {
     throw new Error('Checkpoint projection revision mismatch');
   }
-  if (header.protocolVersion !== (options.supportedProtocolVersion ?? CHECKPOINT_PROTOCOL_VERSION)) {
+  if (!isCheckpointProtocolVersion(header.protocolVersion)
+    || (options.supportedProtocolVersion !== undefined && header.protocolVersion !== options.supportedProtocolVersion)) {
     throw new Error('Unsupported checkpoint protocol version');
   }
   if (header.schemaVersion !== options.supportedSchemaVersion) throw new Error('Unsupported checkpoint schema version');
@@ -374,10 +430,26 @@ function normalizeRow(row: CheckpointRow): Record<string, unknown> {
   return { ...row.payload, id: row.entityId };
 }
 
+async function metadataKeysForTables(
+  db: MaayoDatabase,
+  table: Table<Record<string, unknown>, string>,
+  entityTypes: ReadonlySet<string>,
+): Promise<string[]> {
+  const replaced = [...entityTypes].map((name) => `${name}:`);
+  const protectedPrefixes = db.tables
+    .map(({ name }) => name)
+    .filter((name) => !entityTypes.has(name) && isReplicaEntityTable(name, [table.name]))
+    .map((name) => `${name}:`);
+  const keys = await table.toCollection().primaryKeys();
+  return keys.filter((key) => typeof key === 'string'
+    && replaced.some((prefix) => key.startsWith(prefix))
+    && !protectedPrefixes.some((prefix) => key.startsWith(prefix)));
+}
+
 function normalizeMergeMetadata(item: CheckpointMergeMetadata): Record<string, unknown> {
   return {
-    key: `${item.entityType}:${item.entityId}`,
     ...item.value,
+    key: `${item.entityType}:${item.entityId}`,
   };
 }
 
@@ -430,7 +502,7 @@ async function assertTrackedChannelIsolation(
       const owner = otherOwners.get(key);
       if (owner) {
         const existing = await tables.get(incoming.entityType)?.get(incoming.entityId);
-        if (canonicalJson(existing) !== canonicalJson(normalizeRow(incoming))) {
+        if (canonicalJson(existing, 2) !== canonicalJson(normalizeRow(incoming), 2)) {
           throw new Error(`Checkpoint row ${incoming.entityType}/${incoming.entityId} conflicts with channel ${owner}`);
         }
       }
@@ -498,24 +570,12 @@ async function replaceRemoteHistory(
     .filter((row) => row.source === 'remote' && row.channel === channel)
     .map((row) => row.id);
   if (remoteIds.length > 0) await db._history.bulkDelete(remoteIds);
-  const limit = requestedLimit === Infinity
-    ? Infinity
-    : Math.max(0, Math.floor(requestedLimit ?? 500));
-  const mutations = limit === Infinity
-    ? (remoteHistory ?? [])
-    : (remoteHistory ?? []).slice(-limit);
+  const limit = normalizeRemoteHistoryLimit(requestedLimit);
+  if (limit === 0) return;
+  const mutations = excludeLocalHistory(remoteHistory ?? [], all).slice(-limit);
   const receivedAt = new Date().toISOString();
-  const rows: HistoryRow[] = mutations.map((mutation) => ({ ...mutation, receivedAt, source: 'remote' }));
+  const rows: HistoryRow[] = mutations.map((mutation) => ({ ...mutation, channel, receivedAt, source: 'remote' }));
   if (rows.length > 0) await db._history.bulkPut(rows);
-}
-
-function canonicalJson(value: unknown): string {
-  if (value === null || typeof value !== 'object') return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
-  const entries = Object.entries(value as Record<string, unknown>)
-    .filter(([, item]) => item !== undefined)
-    .sort(([a], [b]) => a.localeCompare(b));
-  return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`).join(',')}}`;
 }
 
 function constantTimeEqual(first: string, second: string): boolean {
@@ -529,7 +589,7 @@ function constantTimeEqual(first: string, second: string): boolean {
 
 function isValidCheckpointEnvelope(value: unknown): value is CheckpointEnvelope {
   if (!isRecord(value)) return false;
-  if (value.protocolVersion !== CHECKPOINT_PROTOCOL_VERSION) return false;
+  if (!isCheckpointProtocolVersion(value.protocolVersion)) return false;
   if (!isNonEmptyString(value.schemaVersion)
     || !isNonEmptyString(value.channel)
     || !isNonEmptyString(value.projectionKey)

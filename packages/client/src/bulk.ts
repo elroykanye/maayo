@@ -1,9 +1,15 @@
 import type { Cursor, Mutation } from '@maayo/protocol';
 import type { Table } from 'dexie';
-import { assertReplicaGeneration, ReplicaChangedError, type CursorRow, type HistoryRow, type LwwWinnerRow, type MaayoDatabase, type ReplicaGeneration } from './database';
+import {
+  assertReplicaGeneration, DEFAULT_POLICY_META_TABLE, excludeLocalHistory, isReplicaEntityTable,
+  normalizeRemoteHistoryLimit, ReplicaChangedError, type CursorRow, type HistoryRow,
+  type LwwWinnerRow, type MaayoDatabase, type ReplicaGeneration,
+} from './database';
 import type { ApplyMutationHook, ApplyOutcome, ApplyResult } from './pull';
+import { compareInstants } from './instant';
 import {
   applyPolicyMutation,
+  parseEntityPayload,
   POLICY_APPLY_OPTIONS,
   type PolicyApplyHook,
   type PolicyMeta,
@@ -16,6 +22,8 @@ export interface MutationPage {
 }
 
 export interface ApplyMutationPageOptions {
+  /** @internal */
+  checkpointMetaTable?: string;
   /** @internal */
   expectedGeneration?: ReplicaGeneration;
   /** @internal */
@@ -34,6 +42,7 @@ interface EntityState {
   changed: boolean;
   deleted: boolean;
   winner?: Pick<Mutation, 'clientTs' | 'deviceId' | 'id'>;
+  historicalWinner?: Pick<Mutation, 'clientTs' | 'deviceId' | 'id'>;
   meta?: PolicyMeta;
   metaTouched: boolean;
 }
@@ -53,9 +62,11 @@ export async function applyMutationPage(
   page: MutationPage,
   options: ApplyMutationPageOptions = {},
 ): Promise<ApplyResult> {
+  const policyOptions = getPolicyOptions(options.applyMutation);
+  const metadataTables = [policyOptions?.metaTable, options.checkpointMetaTable];
   const known = new Map<string, Table<Record<string, unknown>, string>>();
   for (const mutation of page.mutations) {
-    if (known.has(mutation.entityType)) continue;
+    if (known.has(mutation.entityType) || !isReplicaEntityTable(mutation.entityType, metadataTables)) continue;
     try {
       known.set(mutation.entityType, db.table(mutation.entityType));
     } catch {
@@ -63,11 +74,10 @@ export async function applyMutationPage(
     }
   }
 
-  const policyOptions = getPolicyOptions(options.applyMutation);
   const transactionTables: Table[] = [db._history, db._cursors, ...known.values()];
   let metaTable: Table<PolicyMeta, string> | undefined;
   if (policyOptions) {
-    metaTable = db.table<PolicyMeta, string>(policyOptions.metaTable ?? '_syncmeta');
+    metaTable = db.table<PolicyMeta, string>(policyOptions.metaTable ?? DEFAULT_POLICY_META_TABLE);
     transactionTables.push(metaTable);
   }
 
@@ -78,7 +88,7 @@ export async function applyMutationPage(
     assertReplicaGeneration(cursor, options.expectedGeneration);
     if (cursor?.checkpointRequired) throw new ReplicaChangedError('Replica requires a checkpoint before replay');
     if (options.applyMutation && !policyOptions) {
-      result = await applyCustomPage(db, page, options, observations, cursor);
+      result = await applyCustomPage(db, page, options, observations, cursor, metadataTables);
     } else {
       result = await applyFoldedPage(db, page, options, known, policyOptions, metaTable, observations, cursor);
     }
@@ -137,16 +147,17 @@ async function applyFoldedPage(
     const metas = await metaTable.bulkGet(entries);
     [...states.values()].forEach((state, index) => { state.meta = metas[index]; });
   } else {
-    // A single compound-index read supplies tie-break identities for every row
-    // touched by the page; no per-mutation history lookup remains.
-    const pairs = [...states.keys()].map((key) => key.split('\u0000'));
+    // Audit history can include acknowledgements that did not materialize
+    // a row. Only consult it for legacy rows without a recorded winner.
+    const pairs = [...states.keys()].filter((key) => !lwwWinners[key]).map((key) => key.split('\u0000'));
     if (pairs.length > 0) {
       const history = await db._history.where('[entityType+entityId]').anyOf(pairs).toArray();
       for (const row of history) {
         if (row.channel && row.channel !== page.channel) continue;
         const state = states.get(entityKey(row.entityType, row.entityId));
-        if (state && (!state.winner || compareMutation(row, state.winner) > 0)) {
-          state.winner = row;
+        if (!state || (!state.row && row.source === 'local')) continue;
+        if (!state.historicalWinner || compareMutation(row, state.historicalWinner) > 0) {
+          state.historicalWinner = row;
         }
       }
     }
@@ -212,12 +223,8 @@ function foldPolicy(
   policy: Parameters<typeof applyPolicyMutation>[4],
   systemAuthor: string,
 ): ApplyOutcome {
-  let payload: Record<string, unknown>;
-  try {
-    payload = mutation.payload ? JSON.parse(mutation.payload) as Record<string, unknown> : {};
-  } catch {
-    return 'skipped';
-  }
+  const payload = mutation.op === 'DELETE' ? {} : parseEntityPayload(mutation.payload || '{}');
+  if (!payload) return 'skipped';
   if (mutation.op === 'PATCH' && mutation.authorIdentityId === systemAuthor) {
     state.row = { ...(state.row ?? {}), ...payload, id: mutation.entityId };
     state.changed = true;
@@ -237,11 +244,12 @@ function foldPolicy(
 }
 
 function foldLww(state: EntityState, mutation: Mutation, softDelete: boolean): ApplyOutcome {
+  const knownWinner = state.winner ?? state.historicalWinner;
   if (mutation.op === 'DELETE' && !softDelete) {
-    if (state.row && losesToExisting(state.row, mutation.clientTs, mutation, state.winner)) {
+    if (state.row && losesToExisting(state.row, mutation.clientTs, mutation, state.winner, state.historicalWinner)) {
       return 'skipped';
     }
-    if (!state.row && state.winner && compareMutation(mutation, state.winner) <= 0) {
+    if (!state.row && knownWinner && compareMutation(mutation, knownWinner) <= 0) {
       return 'skipped';
     }
     state.row = undefined;
@@ -251,14 +259,14 @@ function foldLww(state: EntityState, mutation: Mutation, softDelete: boolean): A
     return 'applied';
   }
 
-  let payload: Record<string, unknown> = {};
-  if (mutation.op !== 'DELETE') payload = JSON.parse(mutation.payload) as Record<string, unknown>;
+  const payload = mutation.op === 'DELETE' ? {} : parseEntityPayload(mutation.payload);
+  if (!payload) return 'skipped';
   if (state.row) {
     const incomingTs = mutation.op === 'DELETE'
       ? mutation.clientTs
       : String(payload['updatedAt'] ?? mutation.clientTs);
-    if (losesToExisting(state.row, incomingTs, mutation, state.winner)) return 'skipped';
-  } else if (state.winner && compareMutation(mutation, state.winner) <= 0) {
+    if (losesToExisting(state.row, incomingTs, mutation, state.winner, state.historicalWinner)) return 'skipped';
+  } else if (knownWinner && compareMutation(mutation, knownWinner) <= 0) {
     return 'skipped';
   }
 
@@ -276,10 +284,13 @@ function losesToExisting(
   incomingTs: string,
   mutation: Pick<Mutation, 'clientTs' | 'deviceId' | 'id'>,
   winner: Pick<Mutation, 'clientTs' | 'deviceId' | 'id'> | undefined,
+  historicalWinner: Pick<Mutation, 'clientTs' | 'deviceId' | 'id'> | undefined,
 ): boolean {
-  const existingTs = String(row['updatedAt'] ?? row['deletedAt'] ?? '');
-  if (incomingTs < existingTs) return true;
-  return incomingTs === existingTs && Boolean(winner && compareMutation(mutation, winner) <= 0);
+  const existingTs = String(row['updatedAt'] ?? row['deletedAt'] ?? winner?.clientTs ?? '');
+  const timeOrder = compareInstants(incomingTs, existingTs);
+  if (timeOrder < 0) return true;
+  const tieBreaker = winner ?? historicalWinner;
+  return timeOrder === 0 && Boolean(tieBreaker && compareMutation(mutation, tieBreaker) <= 0);
 }
 
 async function applyCustomPage(
@@ -288,6 +299,7 @@ async function applyCustomPage(
   options: ApplyMutationPageOptions,
   observations: Array<[Mutation, ApplyOutcome]>,
   existingCursor: CursorRow | undefined,
+  metadataTables: readonly (string | undefined)[],
 ): Promise<ApplyResult> {
   const lwwWinners: Record<string, LwwWinnerRow> = { ...(existingCursor?.lwwWinners ?? {}) };
   let applied = 0;
@@ -295,10 +307,16 @@ async function applyCustomPage(
   const historyRows: HistoryRow[] = [];
   const receivedAt = new Date().toISOString();
   for (const mutation of page.mutations) {
+    if (!isReplicaEntityTable(mutation.entityType, metadataTables)) {
+      observations.push([mutation, 'skipped']);
+      skipped += 1;
+      continue;
+    }
     const key = entityKey(mutation.entityType, mutation.entityId);
-    let winner = await resolveLwwWinner(db, page.channel, mutation, lwwWinners[key]);
+    const stored = lwwWinners[key];
+    let winner = stored ? fromStoredWinner(stored) : undefined;
     const outcome = await options.applyMutation!(db, mutation, async () => {
-      const delegated = await applyDefaultOne(db, mutation, options.softDelete === true, winner);
+      const delegated = await applyDefaultOne(db, page.channel, mutation, options.softDelete === true, winner);
       if (delegated === 'applied') winner = mutation;
       return delegated;
     });
@@ -338,6 +356,7 @@ function updatedCursor(
 
 async function applyDefaultOne(
   db: MaayoDatabase,
+  channel: string,
   mutation: Mutation,
   softDelete: boolean,
   winner: Pick<Mutation, 'clientTs' | 'deviceId' | 'id'> | undefined,
@@ -345,17 +364,20 @@ async function applyDefaultOne(
   let table: Table<Record<string, unknown>, string>;
   try { table = db.table(mutation.entityType); } catch { return 'skipped'; }
   const existing = await table.get(mutation.entityId);
+  const historicalWinner = winner ? undefined : await findHistoricalWinner(db, channel, mutation, existing !== undefined);
+  const knownWinner = winner ?? historicalWinner;
   if (mutation.op === 'DELETE' && !softDelete) {
-    if (existing && losesToExisting(existing, mutation.clientTs, mutation, winner)) return 'skipped';
-    if (!existing && winner && compareMutation(mutation, winner) <= 0) return 'skipped';
+    if (existing && losesToExisting(existing, mutation.clientTs, mutation, winner, historicalWinner)) return 'skipped';
+    if (!existing && knownWinner && compareMutation(mutation, knownWinner) <= 0) return 'skipped';
     await table.delete(mutation.entityId);
     return 'applied';
   }
-  const payload = mutation.op === 'DELETE' ? {} : JSON.parse(mutation.payload) as Record<string, unknown>;
+  const payload = mutation.op === 'DELETE' ? {} : parseEntityPayload(mutation.payload);
+  if (!payload) return 'skipped';
   if (existing) {
     const incomingTs = mutation.op === 'DELETE' ? mutation.clientTs : String(payload['updatedAt'] ?? mutation.clientTs);
-    if (losesToExisting(existing, incomingTs, mutation, winner)) return 'skipped';
-  } else if (winner && compareMutation(mutation, winner) <= 0) {
+    if (losesToExisting(existing, incomingTs, mutation, winner, historicalWinner)) return 'skipped';
+  } else if (knownWinner && compareMutation(mutation, knownWinner) <= 0) {
     return 'skipped';
   }
   await table.put(mutation.op === 'DELETE'
@@ -364,19 +386,20 @@ async function applyDefaultOne(
   return 'applied';
 }
 
-async function resolveLwwWinner(
+async function findHistoricalWinner(
   db: MaayoDatabase,
   channel: string,
   mutation: Mutation,
-  stored: LwwWinnerRow | undefined,
+  hasMaterializedRow: boolean,
 ): Promise<Pick<Mutation, 'clientTs' | 'deviceId' | 'id'> | undefined> {
-  let winner = stored ? fromStoredWinner(stored) : undefined;
+  let winner: Pick<Mutation, 'clientTs' | 'deviceId' | 'id'> | undefined;
   const history = await db._history
     .where('[entityType+entityId]')
     .equals([mutation.entityType, mutation.entityId])
     .toArray();
   for (const row of history) {
     if (row.channel && row.channel !== channel) continue;
+    if (!hasMaterializedRow && row.source === 'local') continue;
     if (!winner || compareMutation(row, winner) > 0) winner = row;
   }
   return winner;
@@ -392,21 +415,27 @@ async function persistRemoteHistory(
   incoming: HistoryRow[],
   requestedLimit: number | undefined,
 ): Promise<void> {
-  const limit = normalizeHistoryLimit(requestedLimit);
+  const limit = normalizeRemoteHistoryLimit(requestedLimit);
   if (limit === Infinity) {
-    if (incoming.length > 0) await db._history.bulkPut(incoming);
+    if (incoming.length > 0) {
+      const existing = await db._history.bulkGet(incoming.map((row) => row.id));
+      const remote = excludeLocalHistory(incoming, existing);
+      if (remote.length > 0) await db._history.bulkPut(remote);
+    }
     return;
   }
-  const incomingIds = new Set(incoming.map((row) => row.id));
-  const existing = (await db._history.toArray()).filter((row) =>
+  const recorded = await db._history.toArray();
+  const remote = excludeLocalHistory(incoming, recorded);
+  const incomingIds = new Set(remote.map((row) => row.id));
+  const existing = recorded.filter((row) =>
     row.source === 'remote'
     && row.channel === channel
     && !incomingIds.has(row.id));
-  const combined = [...existing, ...incoming];
+  const combined = [...existing, ...remote];
   const kept = limit === 0 ? [] : combined.slice(-limit);
   const keptIds = new Set(kept.map((row) => row.id));
   const deleteIds = combined.filter((row) => !keptIds.has(row.id)).map((row) => row.id);
-  const incomingKept = incoming.filter((row) => keptIds.has(row.id));
+  const incomingKept = remote.filter((row) => keptIds.has(row.id));
   if (deleteIds.length > 0) await db._history.bulkDelete(deleteIds);
   if (incomingKept.length > 0) await db._history.bulkPut(incomingKept);
 }
@@ -419,18 +448,12 @@ function toStoredWinner(winner: Pick<Mutation, 'clientTs' | 'deviceId' | 'id'>):
   return { clientTs: winner.clientTs, deviceId: winner.deviceId, mutationId: winner.id };
 }
 
-function normalizeHistoryLimit(value: number | undefined): number {
-  if (value === Infinity) return Infinity;
-  if (value === undefined) return 500;
-  if (!Number.isFinite(value) || value <= 0) return 0;
-  return Math.floor(value);
-}
-
 function compareMutation(
   a: Pick<Mutation, 'clientTs' | 'deviceId' | 'id'>,
   b: Pick<Mutation, 'clientTs' | 'deviceId' | 'id'>,
 ): number {
-  if (a.clientTs !== b.clientTs) return a.clientTs < b.clientTs ? -1 : 1;
+  const timeOrder = compareInstants(a.clientTs, b.clientTs);
+  if (timeOrder !== 0) return timeOrder;
   if (a.deviceId !== b.deviceId) return a.deviceId < b.deviceId ? -1 : 1;
   if (a.id !== b.id) return a.id < b.id ? -1 : 1;
   return 0;

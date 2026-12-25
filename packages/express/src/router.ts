@@ -1,9 +1,8 @@
 import { Router } from 'express';
-import { brotliCompress, gzip } from 'node:zlib';
+import { brotliCompress, constants, gzip } from 'node:zlib';
 import { createHash } from 'node:crypto';
 import { promisify } from 'node:util';
 import type {
-  BatchMutationsRequest,
   AcceptedMutation,
   RejectedMutation,
   Cursor,
@@ -13,6 +12,8 @@ import {
   isCheckpointEnvelope,
   isSnapshotPackManifest,
   SYSTEM_AUTHOR,
+  readMutationBatch,
+  validateMutation,
 } from '@maayo/protocol';
 import type { MaayoRouterOptions, SavedMutation } from './interfaces';
 
@@ -21,19 +22,25 @@ export function maayoRouter(options: MaayoRouterOptions): Router {
   const router = Router();
 
   router.post('/mutations', async (req, res) => {
-    const body = req.body as BatchMutationsRequest;
+    const rows = readMutationBatch(req.body);
+    if (!rows) {
+      res.status(400).json({ error: 'mutations must be an array of rows with string IDs' });
+      return;
+    }
     const accepted: AcceptedMutation[] = [];
     const rejected: RejectedMutation[] = [];
     const toSave: SavedMutation['mutation'][] = [];
     const seenIds = new Set<string>();
 
-    for (const mutation of body.mutations) {
-      if (seenIds.has(mutation.id)) continue;
-      seenIds.add(mutation.id);
-      if (!mutation.id?.trim()) {
-        rejected.push({ id: mutation.id, reason: 'id is required' });
+    for (const row of rows) {
+      if (seenIds.has(row.id)) continue;
+      seenIds.add(row.id);
+      const result = validateMutation(row);
+      if ('rejected' in result) {
+        rejected.push(result.rejected);
         continue;
       }
+      const { mutation } = result;
       if (mutation.authorIdentityId === SYSTEM_AUTHOR) {
         rejected.push({
           id: mutation.id,
@@ -92,23 +99,35 @@ export function maayoRouter(options: MaayoRouterOptions): Router {
       return;
     }
 
+    const sinceDate = hasSince ? new Date(since) : null;
+    if (sinceDate && Number.isNaN(sinceDate.getTime())) {
+      res.status(400).json({ error: 'since must be a valid ISO-8601 timestamp' });
+      return;
+    }
+    const after = sinceDate && hasLastMutationId ? { lastReceivedAt: sinceDate, lastMutationId } : null;
+
     let rows: SavedMutation[];
-    if (hasSince && hasLastMutationId) {
-      const sinceDate = new Date(since);
-      if (Number.isNaN(sinceDate.getTime())) {
-        res.status(400).json({ error: 'since must be a valid ISO-8601 timestamp' });
+    if (store.readRetainedChanges) {
+      const replay = await store.readRetainedChanges({ channel, after, limit: limit + 1 });
+      if (replay.kind === 'checkpoint-required') {
+        res.status(409).set('Cache-Control', 'no-store').json({
+          code: CHECKPOINT_REQUIRED, channel,
+          retainedLogFloor: replay.retainedLogFloor, checkpointPath: '/sync/checkpoint',
+        });
         return;
       }
+      rows = replay.rows;
+    } else if (after) {
       if (store.isCursorRetained
-        && !(await store.isCursorRetained(channel, sinceDate, lastMutationId))) {
-        res.status(409).json({ code: CHECKPOINT_REQUIRED, channel });
+        && !(await store.isCursorRetained(channel, after.lastReceivedAt, after.lastMutationId))) {
+        res.status(409).set('Cache-Control', 'no-store').json({ code: CHECKPOINT_REQUIRED, channel });
         return;
       }
       if (!store.findChangesByCursor) {
         res.status(501).json({ error: 'store does not support compound-cursor pagination' });
         return;
       }
-      rows = await store.findChangesByCursor(channel, sinceDate, lastMutationId, limit + 1);
+      rows = await store.findChangesByCursor(channel, after.lastReceivedAt, after.lastMutationId, limit + 1);
     } else {
       rows = await store.findChanges(channel, null, limit + 1);
     }
@@ -283,7 +302,7 @@ async function sendCompressedJson(
   const body = Buffer.from(JSON.stringify(value));
   const encoding = chooseEncoding(acceptEncoding);
   const encoded = encoding === 'br'
-    ? await brotliCompressAsync(body)
+    ? await brotliCompressAsync(body, { params: { [constants.BROTLI_PARAM_QUALITY]: 5 } })
     : encoding === 'gzip'
       ? await gzipAsync(body)
       : body;

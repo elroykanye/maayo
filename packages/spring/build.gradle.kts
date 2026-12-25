@@ -27,6 +27,7 @@ dependencies {
     compileOnly("jakarta.servlet:jakarta.servlet-api:6.1.0")
 
     implementation(kotlin("reflect"))
+    implementation("io.github.erdtman:java-json-canonicalization:1.1")
     implementation("com.aayushatharva.brotli4j:brotli4j:1.23.0")
     runtimeOnly("com.aayushatharva.brotli4j:native-linux-x86_64:1.23.0")
     runtimeOnly("com.aayushatharva.brotli4j:native-linux-aarch64:1.23.0")
@@ -39,6 +40,7 @@ dependencies {
     testImplementation("org.springframework.boot:spring-boot-starter-web:$springBootVersion")
     testImplementation("org.springframework.boot:spring-boot-starter-data-jpa:$springBootVersion")
     testImplementation("com.h2database:h2:2.3.232")
+    testRuntimeOnly("org.postgresql:postgresql:42.7.14")
     testImplementation("com.fasterxml.jackson.module:jackson-module-kotlin:$jacksonVersion")
 }
 
@@ -47,7 +49,24 @@ kotlin {
 }
 
 tasks.test {
-    useJUnitPlatform()
+    useJUnitPlatform { excludeTags("browser-interop") }
+}
+
+tasks.register<Test>("browserInteropTest") {
+    description = "Install a Spring snapshot in Chromium and replay the persisted tail."
+    group = LifecycleBasePlugin.VERIFICATION_GROUP
+    testClassesDirs = sourceSets.test.get().output.classesDirs
+    classpath = sourceSets.test.get().runtimeClasspath
+    useJUnitPlatform { includeTags("browser-interop") }
+    testLogging { exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL }
+    val repositoryRoot = projectDir.resolve("../..").canonicalFile
+    systemProperty("maayo.repository.root", repositoryRoot.path)
+    outputs.upToDateWhen { false }
+    doFirst {
+        check(listOf("packages/client/dist/index.js", "packages/protocol/dist/index.js").all {
+            repositoryRoot.resolve(it).isFile
+        }) { "Run pnpm build:client from the repository root before browserInteropTest." }
+    }
 }
 
 publishing {

@@ -1,4 +1,9 @@
-import type { BatchMutationsResponse, Mutation, RejectedMutation } from '@maayo/protocol';
+import {
+  CANONICAL_CHECKPOINT_PROTOCOL_VERSION,
+  type BatchMutationsResponse,
+  type Mutation,
+  type RejectedMutation,
+} from '@maayo/protocol';
 import {
   isRetiredProjection, openDatabase, ReplicaChangedError, type CursorRow, type MaayoDatabase, type UserTableSchema,
   type MigrationDef, type HistoryRow, type OutboxRow, type ReplicaGeneration,
@@ -10,17 +15,21 @@ import {
   SyncHttpError,
   type ApplyMutationHook,
   type ApplyOutcome,
+  type ReplayContinuation,
 } from './pull';
 import { TabCoordinator } from './leader';
 import { fetchWithTimeout } from './transport';
 import {
-  CHECKPOINT_PROTOCOL_VERSION,
   evictCheckpointChannel,
   installCheckpoint,
+  validateCheckpointTables,
   type CheckpointEnvelope,
   type CheckpointInstallOptions,
 } from './checkpoint';
+import { POLICY_APPLY_OPTIONS, type PolicyApplyHook } from './policies';
 import { WorkingSetRegistry, type WorkingSetDescriptor } from './working-set';
+import { compareInstants } from './instant';
+import { installSnapshotPackFromHttp, type SnapshotPackHttpOptions } from './snapshot-pack';
 
 export type SyncPhase =
   | 'auth'
@@ -46,11 +55,16 @@ export interface SyncTelemetryEvent {
   terminalState?: SyncStatus;
 }
 
-export interface CheckpointSyncConfig extends Omit<CheckpointInstallOptions, 'expectedChannel' | 'expectedProjectionKey'> {
+export interface CheckpointSyncConfig extends Omit<CheckpointInstallOptions, 'expectedChannel' | 'expectedProjectionKey' | 'signal'> {
   /** Must partition by every auth/projection input that can change visible rows. */
   projectionKey: string | ((channel: string) => string | Promise<string>);
   /** Optional ETag reuse hook; return a known checkpoint validator for this channel/projection. */
   etag?: string | ((channel: string, projectionKey: string) => string | undefined | Promise<string | undefined>);
+  /** Prefer snapshot packs over the single-response checkpoint for initial sync and recovery. */
+  snapshotPack?: Pick<SnapshotPackHttpOptions, 'concurrency' | 'cache'> & {
+    /** Required for static channels. Working sets use their descriptor's tenant. */
+    tenantId?: string | ((channel: string) => string | Promise<string>);
+  };
   /** Abort the complete push + checkpoint + tail cycle after this budget. */
   hardBudgetMs?: number;
 }
@@ -133,6 +147,8 @@ interface PreparedTarget {
   generation: ReplicaGeneration;
   projectionKey?: string;
   projectionRevision?: string;
+  tenantId?: string;
+  schemaVersion?: string;
 }
 
 export class SyncEngine {
@@ -152,6 +168,10 @@ export class SyncEngine {
   private _initializingWorkingSets = true;
 
   constructor(private readonly config: SyncConfig) {
+    if (config.checkpoint) {
+      const policy = (config.applyMutation as PolicyApplyHook | undefined)?.[POLICY_APPLY_OPTIONS];
+      validateCheckpointTables(config.checkpoint.replaceEntityTypes, config.checkpoint.metaTable, policy?.metaTable);
+    }
     this.db = openDatabase(config.dbName, config.tables, config.migrations);
     this._coordinator = new TabCoordinator(config.dbName);
     this.workingSets = new WorkingSetRegistry({
@@ -263,10 +283,11 @@ export class SyncEngine {
 
   /** Returns all recorded mutations for a record, oldest first. */
   async history(entityType: string, entityId: string): Promise<HistoryRow[]> {
-    return this.db._history
+    const rows = await this.db._history
       .where('[entityType+entityId]')
       .equals([entityType, entityId])
-      .sortBy('clientTs');
+      .toArray();
+    return rows.sort((a, b) => compareInstants(a.clientTs, b.clientTs));
   }
 
   /**
@@ -475,17 +496,19 @@ export class SyncEngine {
     const prepared = await this._prepareTarget(target);
     if (!prepared) return;
     await this._installCheckpointIfUseful(channel, headers, signal, 'fresh', prepared);
+    const continuation: ReplayContinuation = { visitedIds: new Set() };
     let hasMore = true;
     let recovered = false;
     while (hasMore && !this._evicting.has(channel)) {
       try {
-        const result = await this._pullOnePage(channel, headers, signal, prepared);
+        const result = await this._pullOnePage(channel, headers, signal, prepared, continuation);
         hasMore = result.hasMore;
       } catch (error) {
         if (!(error instanceof CheckpointRequiredError) || error.channel !== channel
           || !this.config.checkpoint || recovered || this._evicting.has(channel)) throw error;
         recovered = true;
         await this._installCheckpointIfUseful(channel, headers, signal, 'required', prepared);
+        continuation.visitedIds.clear();
       }
     }
     if (descriptor && this.workingSets.prefetchable().some((item) => item.id === descriptor.id)) {
@@ -498,6 +521,7 @@ export class SyncEngine {
     headers: Record<string, string>,
     signal: AbortSignal,
     prepared: PreparedTarget,
+    continuation: ReplayContinuation,
   ): ReturnType<typeof pull> {
     const start = performance.now();
     this._emitTelemetry({ phase: 'pull', channel, status: 'start' });
@@ -510,6 +534,8 @@ export class SyncEngine {
         signal,
         softDelete: this.config.softDelete,
         applyMutation: this.config.applyMutation,
+        checkpointMetaTable: this.config.checkpoint?.metaTable,
+        continuation,
         onApplied: this.config.onApplied,
         expectedGeneration: prepared.generation,
         projection: prepared.projectionKey === undefined ? undefined : {
@@ -555,9 +581,45 @@ export class SyncEngine {
       return;
     }
 
+    if (config.snapshotPack) {
+      const start = performance.now();
+      this._emitTelemetry({ phase: 'checkpoint', channel, status: 'start' });
+      const configuredTenant = config.snapshotPack.tenantId;
+      const tenantId = prepared.tenantId
+        ?? (typeof configuredTenant === 'function' ? await configuredTenant(channel) : configuredTenant);
+      if (!tenantId?.trim()) throw new Error(`Snapshot pack tenant is required for channel ${channel}`);
+      signal.throwIfAborted();
+      const snapshotHeaders = Object.fromEntries(
+        Object.entries(headers).filter(([name]) => name.toLowerCase() !== 'if-none-match'),
+      );
+      const manifest = await installSnapshotPackFromHttp(this.db, {
+        ...config,
+        baseUrl: this.config.baseUrl,
+        tenantId,
+        supportedSchemaVersion: prepared.schemaVersion ?? config.supportedSchemaVersion,
+        expectedChannel: channel,
+        expectedProjectionKey: projectionKey,
+        expectedProjectionRevision: projectionRevision,
+        expectedGeneration: generation,
+        concurrency: config.snapshotPack.concurrency,
+        cache: config.snapshotPack.cache,
+        requestTimeoutMs: this.config.requestTimeoutMs,
+        headers: snapshotHeaders,
+        signal,
+      });
+      signal.throwIfAborted();
+      this._emitTelemetry({
+        phase: 'checkpoint', channel, status: 'end',
+        rows: manifest.chunks.reduce((total, chunk) => total + chunk.rowCount, 0),
+        elapsedMs: performance.now() - start,
+      });
+      return;
+    }
+
     const requiresBody = reason === 'required' || Boolean(cursor?.checkpointRequired);
     const url = new URL(`${this.config.baseUrl}/sync/checkpoint`);
     url.searchParams.set('channel', channel);
+    url.searchParams.set('checkpointVersion', String(config.supportedProtocolVersion ?? CANONICAL_CHECKPOINT_PROTOCOL_VERSION));
     const etag = requiresBody
       ? undefined
       : await this._checkpointEtag(channel, projectionKey, config);
@@ -613,11 +675,11 @@ export class SyncEngine {
     const transactionStart = performance.now();
     await installCheckpoint(this.db, envelope, {
       ...config,
+      signal,
       expectedChannel: channel,
       expectedProjectionKey: projectionKey,
       expectedProjectionRevision: projectionRevision,
       expectedGeneration: generation,
-      supportedProtocolVersion: CHECKPOINT_PROTOCOL_VERSION,
     });
     signal.throwIfAborted();
     this._emitTelemetry({
@@ -650,7 +712,9 @@ export class SyncEngine {
       && entry.descriptor.channel === descriptor.channel
       && (entry.descriptor.tenantId !== descriptor.tenantId
         || entry.descriptor.projectionKey !== descriptor.projectionKey
-        || entry.descriptor.projectionRevision !== descriptor.projectionRevision));
+        || entry.descriptor.projectionRevision !== descriptor.projectionRevision
+        || (this.config.checkpoint?.snapshotPack !== undefined
+          && entry.descriptor.schemaVersion !== descriptor.schemaVersion)));
     if (conflict) throw new Error(`Working set channel ${descriptor.channel} has a conflicting projection identity`);
   }
 
@@ -678,7 +742,11 @@ export class SyncEngine {
         || cursor?.checkpointProjectionRevision !== projectionRevision) return undefined;
       generation.replicaGeneration = cursor.replicaGeneration;
     }
-    return { cursor, generation, projectionKey, projectionRevision };
+    return {
+      cursor, generation, projectionKey, projectionRevision,
+      tenantId: descriptor?.tenantId,
+      schemaVersion: descriptor?.schemaVersion,
+    };
   }
 
   private async _checkpointProjectionKey(channel: string, config: CheckpointSyncConfig): Promise<string> {

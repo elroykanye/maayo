@@ -31,6 +31,39 @@ describe('MaayoModule HTTP boundary', () => {
     expect(store.persisted.size).toBe(0);
   });
 
+  it('rejects a non-entity payload and commits the valid row from the same batch', async () => {
+    const store = new ConcurrentUniqueStore();
+    const baseUrl = await startApplication(store);
+    const invalid = { ...makeMutation('01ABCDEFGHJKMNPQRSTVWXYZA7'), payload: '[]' };
+    const absentDate = { ...makeMutation('01ABCDEFGHJKMNPQRSTVWXYZA8'), clientTs: '2026-02-30T00:00:00Z' };
+    const tooLong = { ...makeMutation('01ABCDEFGHJKMNPQRSTVWXYZAC'), entityId: 'x'.repeat(256) };
+    const valid = makeMutation('01ABCDEFGHJKMNPQRSTVWXYZA9');
+    const deletion = { ...makeMutation('01ABCDEFGHJKMNPQRSTVWXYZAA'), op: 'DELETE' as const, payload: '' };
+
+    const response = await postMutations(baseUrl, [invalid, absentDate, tooLong, valid, { ...deletion, payload: undefined, parentIds: undefined }]);
+
+    expect(response.body.rejected).toMatchObject([
+      { id: invalid.id, code: 'invalid_payload' },
+      { id: absentDate.id, code: 'invalid_mutation' },
+      { id: tooLong.id, code: 'invalid_mutation' },
+    ]);
+    expect(response.body.accepted.map(({ id }) => id)).toEqual([valid.id, deletion.id]);
+    expect([...store.persisted.keys()]).toEqual([valid.id, deletion.id]);
+    expect(store.persisted.get(deletion.id)?.mutation).toMatchObject({ parentIds: [], payload: '{}' });
+  });
+
+  it('returns 400 before persistence when a row has no string ID', async () => {
+    const store = new ConcurrentUniqueStore();
+    const baseUrl = await startApplication(store);
+    const response = await fetch(`${baseUrl}/sync/mutations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mutations: [makeMutation('01ABCDEFGHJKMNPQRSTVWXYZAB'), { channel: 'org:wire' }] }),
+    });
+    expect(response.status).toBe(400);
+    expect(store.saveCalls).toBe(0);
+  });
+
   it('accepts authorized writes after resolving their trusted author', async () => {
     const store = new ConcurrentUniqueStore();
     const resolveAuthorIdentityId = vi.fn(() => 'user-1');
@@ -140,6 +173,51 @@ describe('MaayoModule HTTP boundary', () => {
     expect(response.status).toBe(501);
   });
 
+  it('reads a retained page or returns explicit checkpoint recovery from the same store operation', async () => {
+    const channel = 'org:wire';
+    const receivedAt = new Date('2026-09-02T12:00:00Z');
+    const floor = { lastMutationId: 'm-1', lastReceivedAt: receivedAt.toISOString() };
+    const rows = ['m-2', 'm-3'].map((id) => ({ mutation: makeMutation(id), receivedAt }));
+    const readRetainedChanges = vi.fn(async ({ after }: { after: { lastMutationId: string } | null }) => {
+      if (after?.lastMutationId !== floor.lastMutationId) {
+        return { kind: 'checkpoint-required', retainedLogFloor: floor } as const;
+      }
+      return { kind: 'available', rows } as const;
+    });
+    const store = Object.assign(new ConcurrentUniqueStore(), { readRetainedChanges });
+    const legacyRead = vi.spyOn(store, 'findChanges');
+    const baseUrl = await startApplication(store);
+
+    const bootstrap = await fetch(`${baseUrl}/sync/changes?channel=org%3Awire&limit=1`);
+    expect(bootstrap.status).toBe(409);
+    expect(bootstrap.headers.get('cache-control')).toBe('no-store');
+    expect(await bootstrap.json()).toEqual({
+      code: 'CHECKPOINT_REQUIRED', channel, retainedLogFloor: floor, checkpointPath: '/sync/checkpoint',
+    });
+
+    const params = new URLSearchParams({
+      channel, limit: '1', since: floor.lastReceivedAt, lastMutationId: floor.lastMutationId,
+    });
+    const continuation = await fetch(`${baseUrl}/sync/changes?${params}`);
+    expect(continuation.status).toBe(200);
+    expect(await continuation.json()).toEqual({
+      channel, mutations: [rows[0].mutation], hasMore: true,
+      cursor: { lastMutationId: rows[0].mutation.id, lastReceivedAt: floor.lastReceivedAt },
+    });
+
+    params.set('lastMutationId', 'm-0');
+    const stale = await fetch(`${baseUrl}/sync/changes?${params}`);
+    expect(stale.status).toBe(409);
+    expect(await stale.json()).toMatchObject({ code: 'CHECKPOINT_REQUIRED', retainedLogFloor: floor });
+
+    expect(readRetainedChanges.mock.calls).toEqual([
+      [{ channel, after: null, limit: 2 }],
+      [{ channel, after: { lastReceivedAt: receivedAt, lastMutationId: 'm-1' }, limit: 2 }],
+      [{ channel, after: { lastReceivedAt: receivedAt, lastMutationId: 'm-0' }, limit: 2 }],
+    ]);
+    expect(legacyRead).not.toHaveBeenCalled();
+  });
+
   it('pages tied timestamps exactly once through the compound store seam', async () => {
     const store = new TiedCursorStore();
     const baseUrl = await startApplication(store);
@@ -175,7 +253,7 @@ async function startApplication(store: MaayoStore, authorizer?: ChannelAuthorize
   return `http://127.0.0.1:${address.port}`;
 }
 
-async function postMutations(baseUrl: string, mutations: Mutation[]) {
+async function postMutations(baseUrl: string, mutations: unknown[]) {
   const response = await fetch(`${baseUrl}/sync/mutations`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },

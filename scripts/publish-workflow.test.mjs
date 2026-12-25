@@ -5,27 +5,17 @@ import test from 'node:test';
 const workflow = readFileSync(new URL('../.github/workflows/publish.yml', import.meta.url), 'utf8');
 const packageNames = ['protocol', 'client', 'angular', 'react', 'nest', 'express'];
 
-test('supports a deliberate npm-only recovery run', () => {
-  assert.match(workflow, /workflow_dispatch:/);
-  assert.match(workflow, /force_npm:/);
-  assert.match(workflow, /if \[ "\$\{\{ inputs\.force_npm \}\}" = "true" \]/);
-});
-
-test('publishes pnpm-packed tarballs through the npm trusted-publishing client', () => {
-  assert.match(workflow, /node-version: 24/);
-  assert.match(workflow, /npm install --global npm@latest/);
-  assert.doesNotMatch(workflow, /NODE_AUTH_TOKEN/);
-
-  for (const packageName of packageNames) {
-    assert.match(
-      workflow,
-      new RegExp(`node scripts/publish-npm-package\\.mjs packages/${packageName}`),
-    );
-    assert.doesNotMatch(
-      workflow,
-      new RegExp(`pnpm --filter @maayo/${packageName} publish`),
-    );
-  }
+test('ordinary PRs can validate exact artifacts with no publication access', () => {
+  const [verify, promote] = workflow.split('\n  promote:\n');
+  assert.match(verify, /pull_request:/);
+  assert.match(verify, /artifact-ids:/);
+  assert.match(verify, /verify-local-maven/);
+  assert.doesNotMatch(verify, /packages: write|id-token: write/);
+  assert.match(promote, /needs: verify/);
+  assert.match(promote, /needs.verify.outputs.approved/);
+  assert.match(promote, /environment: release/);
+  assert.match(promote, /promote.py publish/);
+  assert.doesNotMatch(workflow, /pnpm build|pnpm pack|gradlew publish|force_npm/);
 });
 
 test('every published package identifies the trusted GitHub repository', () => {

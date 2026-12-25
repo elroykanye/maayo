@@ -5,6 +5,7 @@ export async function fetchWithTimeout<T>(
   init: RequestInit,
   consume: (response: Response) => Promise<T>,
   requestedTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+  fetcher: typeof fetch = globalThis.fetch,
 ): Promise<T> {
   const controller = new AbortController();
   const timeoutMs = Number.isFinite(requestedTimeoutMs) && requestedTimeoutMs > 0
@@ -28,7 +29,7 @@ export async function fetchWithTimeout<T>(
 
   try {
     const request = (async () => {
-      const response = await fetch(input, { ...init, signal: controller.signal });
+      const response = await fetcher(input, { ...init, signal: controller.signal });
       return consume(response);
     })();
     return await Promise.race([request, aborted]);

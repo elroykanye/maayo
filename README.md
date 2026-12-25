@@ -5,7 +5,7 @@
 [![CI](https://github.com/elroykanye/maayo/actions/workflows/ci.yml/badge.svg)](https://github.com/elroykanye/maayo/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Maayo is for applications that need to work without a network connection. Local writes go into an IndexedDB outbox immediately and sync to your server whenever connectivity returns. The server side is two HTTP endpoints — implement them on any backend, any database, any language.
+Maayo is for applications that need to work without a network connection. Local writes go into an IndexedDB outbox immediately and sync to your server whenever connectivity returns. The base protocol uses two HTTP endpoints. Servers that prune history can also offer checkpoints or snapshot packs for recovery.
 
 ## Packages
 
@@ -15,7 +15,7 @@ Maayo is for applications that need to work without a network connection. Local 
 | [`@maayo/client`](https://www.npmjs.com/package/@maayo/client) | [![npm](https://img.shields.io/npm/v/@maayo/client?style=flat-square)](https://www.npmjs.com/package/@maayo/client) | [![downloads](https://img.shields.io/npm/dm/@maayo/client?style=flat-square)](https://www.npmjs.com/package/@maayo/client) | Core engine: outbox, push/pull, LWW |
 | [`@maayo/react`](https://www.npmjs.com/package/@maayo/react) | [![npm](https://img.shields.io/npm/v/@maayo/react?style=flat-square)](https://www.npmjs.com/package/@maayo/react) | [![downloads](https://img.shields.io/npm/dm/@maayo/react?style=flat-square)](https://www.npmjs.com/package/@maayo/react) | React / Next.js hooks |
 | [`@maayo/angular`](https://www.npmjs.com/package/@maayo/angular) | [![npm](https://img.shields.io/npm/v/@maayo/angular?style=flat-square)](https://www.npmjs.com/package/@maayo/angular) | [![downloads](https://img.shields.io/npm/dm/@maayo/angular?style=flat-square)](https://www.npmjs.com/package/@maayo/angular) | Angular signals + DI |
-| `@maayo/spring` | [![GitHub Packages](https://img.shields.io/badge/GitHub%20Packages-0.3.2-blue?style=flat-square)](https://github.com/elroykanye/maayo/packages) | — | Spring Boot autoconfiguration |
+| [`dev.maayo:maayo-spring`](docs/packages/spring.md) | [GitHub Packages](https://github.com/elroykanye/maayo/packages) | — | Spring Boot autoconfiguration |
 
 ## How it works
 
@@ -29,7 +29,7 @@ apply to local tables ←
 update cursor ←
 ```
 
-Writes are local-first — they appear in the UI instantly even offline. Push and pull run independently. A device can be offline for days, queue hundreds of writes, and sync cleanly when it reconnects.
+Writes are durable once the outbox write resolves. To show pending edits immediately, render them over the local replica as the Field Notes app does. On reconnect, the engine pushes queued writes, then pulls changes. Apps with log retention can configure checkpoint or snapshot pack recovery.
 
 ## Quick start
 
@@ -40,20 +40,29 @@ npm install @maayo/react @maayo/client dexie
 ```
 
 ```tsx
-// layout.tsx — add 'use client' for Next.js App Router
+'use client';
+
 import { SyncProvider, useCollection } from '@maayo/react';
 
-function App() {
+type Student = { id: string; name: string };
+const syncConfig = {
+  baseUrl: 'https://api.example.com',
+  dbName: 'myapp-org-abc-user-42',
+  channels: ['org:abc'],
+  tables: { Student: 'id' },
+};
+
+export default function App() {
   return (
-    <SyncProvider config={{ baseUrl: 'https://api.example.com', dbName: 'myapp', channels: ['org:abc'] }}>
+    <SyncProvider config={syncConfig}>
       <StudentList />
     </SyncProvider>
   );
 }
 
 function StudentList() {
-  const students = useCollection('students');
-  return students.map(s => <div key={s.id}>{s.name}</div>);
+  const students = useCollection<Student>('Student');
+  return students.map(student => <div key={student.id}>{student.name}</div>);
 }
 ```
 
@@ -65,32 +74,42 @@ npm install @maayo/angular @maayo/client dexie
 
 ```ts
 // app.config.ts
+import type { ApplicationConfig } from '@angular/core';
 import { provideSync } from '@maayo/angular';
 
-export const appConfig = {
-  providers: [provideSync({ baseUrl: 'https://api.example.com', dbName: 'myapp', channels: ['org:abc'] })]
+export const appConfig: ApplicationConfig = {
+  providers: [
+    provideSync({
+      baseUrl: 'https://api.example.com',
+      dbName: 'myapp-org-abc-user-42',
+      channels: ['org:abc'],
+      tables: { Student: 'id' },
+    }),
+  ],
 };
 ```
 
 ```ts
-// component
-students = syncCollection('students');
-status = injectSyncStatus();
+import { Component } from '@angular/core';
+import { injectSyncStatus, syncCollection } from '@maayo/angular';
+
+type Student = { id: string; name: string };
+
+@Component({
+  selector: 'app-student-list',
+  template: '@for (student of students(); track student.id) { <p>{{ student.name }}</p> }',
+})
+export class StudentListComponent {
+  readonly students = syncCollection<Student>('Student');
+  readonly status = injectSyncStatus();
+}
 ```
 
 ### Spring Boot server
 
-```kotlin
-// build.gradle.kts
-repositories {
-    maven { url = uri("https://maven.pkg.github.com/elroykanye/maayo") }
-}
-dependencies {
-    implementation("dev.maayo:maayo-spring:0.3.2")
-}
-```
+Add `dev.maayo:maayo-spring` and configure storage and authorization for your application. [Spring adapter setup](docs/packages/spring.md)
 
-Any backend language works — see the [protocol spec](docs/protocol.md).
+The same browser client works with other server platforms that implement the wire contract. [Protocol specification](docs/protocol.md)
 
 ## Framework support
 
@@ -104,8 +123,9 @@ Any backend language works — see the [protocol spec](docs/protocol.md).
 
 | Backend | Support |
 |---------|---------|
-| Spring Boot | `@maayo/spring` (GitHub Packages) |
-| Node.js / Express / Fastify | Implement 2 endpoints — [protocol spec](docs/protocol.md) |
+| Spring Boot | [`dev.maayo:maayo-spring`](docs/packages/spring.md) |
+| Express | [`@maayo/express`](packages/express/README.md) |
+| NestJS | [`@maayo/nest`](packages/nest/README.md) |
 | Python / FastAPI / Django | Implement 2 endpoints — [protocol spec](docs/protocol.md) |
 | Go, Rails, Laravel, any | Implement 2 endpoints — [protocol spec](docs/protocol.md) |
 
@@ -114,7 +134,8 @@ Any backend language works — see the [protocol spec](docs/protocol.md).
 - [Getting Started](docs/getting-started.md)
 - [Core Concepts](docs/concepts.md)
 - [Protocol Specification](docs/protocol.md)
-- [Architecture & Roadmap](docs/architecture.md)
+- [Architecture and integration](docs/architecture.md)
+- [Runnable Field Notes app](apps/offline-notes/README.md)
 
 ## License
 

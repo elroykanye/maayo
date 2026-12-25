@@ -1,21 +1,24 @@
 package dev.maayo.spring
 
 import com.fasterxml.jackson.databind.JsonNode
-import com.fasterxml.jackson.databind.MapperFeature
 import com.fasterxml.jackson.databind.ObjectMapper
-import com.fasterxml.jackson.databind.SerializationFeature
 import com.fasterxml.jackson.databind.node.ObjectNode
 import dev.maayo.spring.api.CheckpointMaterializedRow
 import dev.maayo.spring.api.CheckpointMergeMetadata
 import dev.maayo.spring.api.Cursor
+import org.erdtman.jcs.JsonCanonicalizer
+import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.security.Principal
+import java.time.Clock
 import java.time.Instant
 import java.util.Base64
-import java.util.concurrent.ConcurrentHashMap
+import java.util.PriorityQueue
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
+
+private const val SNAPSHOT_PACK_PROTOCOL_VERSION = 2
 
 fun interface SnapshotTenantResolver {
     fun resolve(principal: Principal?, channel: String): String
@@ -46,7 +49,7 @@ data class SnapshotPackChunkReference(
 data class SnapshotPackIntegrity(val algorithm: String = "sha-256", val manifestDigest: String)
 
 data class SnapshotPackManifest(
-    val protocolVersion: Int = 1,
+    val protocolVersion: Int = SNAPSHOT_PACK_PROTOCOL_VERSION,
     val identity: SnapshotPackIdentity,
     val cacheKey: String,
     val generation: String,
@@ -57,19 +60,20 @@ data class SnapshotPackManifest(
     val deliveryToken: String,
 )
 
-class SnapshotPackService(
+class SnapshotPackService @JvmOverloads constructor(
     private val provider: CheckpointProvider,
     objectMapper: ObjectMapper,
     signingKey: String,
     private val maxRowsPerChunk: Int,
     private val ttlSeconds: Long,
+    private val clock: Clock = Clock.systemUTC(),
 ) {
     private val mapper = objectMapper
-    private val canonical = objectMapper.copy()
-        .enable(MapperFeature.SORT_PROPERTIES_ALPHABETICALLY)
-        .enable(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS)
     private val key = signingKey.toByteArray(StandardCharsets.UTF_8)
-    private val storedChunks = ConcurrentHashMap<String, StoredChunk>()
+    private val deliveryLock = Any()
+    private val storedChunks = mutableMapOf<String, StoredChunk>()
+    private val grants = mutableMapOf<String, DeliveryGrant>()
+    private val expirations = PriorityQueue(compareBy<DeliveryGrant> { it.expiresAt })
 
     init {
         require(signingKey.length >= 32) { "maayo.snapshot-signing-key must contain at least 32 characters" }
@@ -106,28 +110,26 @@ class SnapshotPackService(
                 CheckpointMergeMetadata(it.entityType, it.entityId, it.mergeMetadata)
             } }
             val content = mapOf("rows" to wireRows, "mergeMetadata" to wireMetadata)
-            val bytes = canonical.writeValueAsBytes(content)
+            val bytes = canonicalBytes(content)
             SnapshotPackChunk(sha256(bytes), wireRows, wireMetadata) to bytes.size
         }
-        val createdAt = Instant.now()
+        val createdAt = clock.instant()
         val expiresAt = createdAt.plusSeconds(ttlSeconds)
-        val cacheKey = sha256(canonical.writeValueAsBytes(identity))
+        val cacheKey = cacheKey(identity)
         val references = chunks.map { (chunk, size) ->
             SnapshotPackChunkReference(chunk.digest, size, chunk.rows.size, chunk.mergeMetadata.size)
         }
         val core = mapOf(
-            "protocolVersion" to 1,
+            "protocolVersion" to SNAPSHOT_PACK_PROTOCOL_VERSION,
             "identity" to identity,
             "cacheKey" to cacheKey,
             "createdAt" to createdAt.toString(),
             "expiresAt" to expiresAt.toString(),
             "chunks" to references,
         )
-        val generation = sha256(canonical.writeValueAsBytes(core))
+        val generation = sha256(canonicalBytes(core))
         val token = token(generation, expiresAt.epochSecond)
-        chunks.forEach { (chunk, _) ->
-            storedChunks[chunk.digest] = StoredChunk(identity, generation, expiresAt, chunk)
-        }
+        retainGrant(identity, generation, expiresAt, token, chunks.map { it.first })
         return SnapshotPackManifest(
             identity = identity,
             cacheKey = cacheKey,
@@ -140,25 +142,60 @@ class SnapshotPackService(
         )
     }
 
+    @JvmOverloads
     fun chunk(
         tenantId: String,
         channel: String,
         projectionKey: String,
         digest: String,
         deliveryToken: String,
-    ): SnapshotPackChunk? {
-        val stored = storedChunks[digest] ?: return null
-        if (stored.expiresAt <= Instant.now()) {
-            storedChunks.remove(digest, stored)
-            return null
-        }
-        if (stored.identity.tenantId != tenantId || stored.identity.channel != channel
-            || stored.identity.projectionKey != projectionKey) return null
+        projectionRevision: String? = null,
+    ): SnapshotPackChunk? = synchronized(deliveryLock) {
+        pruneExpiredGrants(clock.instant())
+        val grant = grants[deliveryToken.substringBefore('.')] ?: return@synchronized null
+        if (grant.identity.tenantId != tenantId || grant.identity.channel != channel
+            || grant.identity.projectionKey != projectionKey
+            || (projectionRevision != null && grant.identity.projectionRevision != projectionRevision)
+            || digest !in grant.digests) return@synchronized null
         if (!MessageDigest.isEqual(
-                token(stored.generation, stored.expiresAt.epochSecond).toByteArray(),
+                grant.token.toByteArray(),
                 deliveryToken.toByteArray(),
-            )) return null
-        return stored.chunk
+            )) return@synchronized null
+        storedChunks[digest]?.chunk
+    }
+
+    private fun retainGrant(
+        identity: SnapshotPackIdentity,
+        generation: String,
+        expiresAt: Instant,
+        token: String,
+        chunks: List<SnapshotPackChunk>,
+    ): Unit = synchronized(deliveryLock) {
+        pruneExpiredGrants(clock.instant())
+        if (generation in grants) return@synchronized
+        val digests = mutableSetOf<String>()
+        for (chunk in chunks) {
+            if (digests.add(chunk.digest)) {
+                storedChunks.getOrPut(chunk.digest) { StoredChunk(chunk) }.references++
+            }
+        }
+        val grant = DeliveryGrant(identity, generation, expiresAt, token, digests)
+        grants[generation] = grant
+        expirations.add(grant)
+    }
+
+    private fun pruneExpiredGrants(now: Instant) {
+        while (true) {
+            val grant = expirations.peek() ?: return
+            if (grant.expiresAt > now) return
+            expirations.remove()
+            grants.remove(grant.generation)
+            for (digest in grant.digests) {
+                val stored = storedChunks.getValue(digest)
+                stored.references--
+                if (stored.references == 0) storedChunks.remove(digest)
+            }
+        }
     }
 
     private fun CheckpointRow.toWireRow(): CheckpointMaterializedRow {
@@ -185,10 +222,35 @@ class SnapshotPackService(
     private fun sha256(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256")
         .digest(bytes).joinToString("") { "%02x".format(it) }
 
-    private data class StoredChunk(
+    private fun canonicalBytes(value: Any): ByteArray =
+        JsonCanonicalizer(mapper.writeValueAsString(value)).getEncodedUTF8()
+
+    private fun cacheKey(identity: SnapshotPackIdentity): String = listOf(
+        identity.tenantId,
+        identity.channel,
+        identity.projectionKey,
+        identity.projectionRevision,
+        identity.schemaVersion,
+        identity.throughCursor.lastReceivedAt.orEmpty(),
+        identity.throughCursor.lastMutationId.orEmpty(),
+    ).joinToString("|") {
+        // Match the protocol's encodeURIComponent rather than HTML form encoding.
+        URLEncoder.encode(it, StandardCharsets.UTF_8)
+            .replace("+", "%20")
+            .replace("%21", "!")
+            .replace("%27", "'")
+            .replace("%28", "(")
+            .replace("%29", ")")
+            .replace("%7E", "~")
+    }
+
+    private class StoredChunk(val chunk: SnapshotPackChunk, var references: Int = 0)
+
+    private data class DeliveryGrant(
         val identity: SnapshotPackIdentity,
         val generation: String,
         val expiresAt: Instant,
-        val chunk: SnapshotPackChunk,
+        val token: String,
+        val digests: Set<String>,
     )
 }

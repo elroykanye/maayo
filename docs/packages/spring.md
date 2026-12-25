@@ -18,7 +18,10 @@ Requires Spring Boot 3.x, Java 17+.
 
 ### Path 1: already using Spring Data JPA (zero config)
 
-Add the dependency. A `maayo_mutation` table is created automatically via Hibernate DDL and the two controllers register. Nothing else needed.
+Add the dependency and include Spring Data JPA. When Hibernate is configured to manage the
+schema, it can create `maayo_mutations` and `maayo_replay_clock` for development. With
+schema validation or external schema management, provision both tables before starting
+the adapter. See [JPA schema](#jpa-schema-when-using-the-built-in-jpa-adapter).
 
 ### Path 2: bring your own SQL store (PostgreSQL example)
 
@@ -173,6 +176,18 @@ constraint or index, including `maayoId` in the MongoDB example. The JPA reposit
 insert in an isolated transaction, reads committed winners after a uniqueness conflict, and retries
 only remaining IDs. Unrelated persistence failures remain visible.
 
+The JDBC and Mongo examples illustrate insert-or-read behavior and compound cursor
+queries. Their wall-clock receipt allocation does not order concurrent commits.
+A custom repository must coordinate receipt assignment and commit order when concurrent
+writers can otherwise make a lower receipt visible after a reader advances its cursor.
+
+For an application-owned database effect, use a custom `MaayoRepository` that stores the
+mutation ID and receipt and updates the application state in the same transaction. Apply the
+effect only when the ID is newly inserted. On retry, read the original receipt from the database.
+The built-in JPA repository commits its log inserts in a separate transaction, so an application
+transaction around a call to it does not couple an application write to that insert.
+[PostgreSQL fixture](../../packages/spring/src/test/kotlin/dev/maayo/spring/PostgresBusinessEffectIntegrationTest.kt)
+
 ---
 
 ## `ChannelAuthorizer`
@@ -210,10 +225,11 @@ Both properties have defaults — zero YAML is needed for the common case.
 
 ## JPA schema (when using the built-in JPA adapter)
 
-For production, manage the table with Flyway or Liquibase rather than relying on `ddl-auto`:
+For production, manage the tables with Flyway or Liquibase. The auto-configured JPA
+adapter needs `maayo_replay_clock` to order mutation receipts by commit:
 
 ```sql
-CREATE TABLE maayo_mutation (
+CREATE TABLE maayo_mutations (
     id                 BIGSERIAL    PRIMARY KEY,
     maayo_id           VARCHAR(26)  NOT NULL UNIQUE,
     channel            VARCHAR(255) NOT NULL,
@@ -223,12 +239,20 @@ CREATE TABLE maayo_mutation (
     payload            TEXT         NOT NULL,
     author_identity_id VARCHAR(255) NOT NULL,
     device_id          VARCHAR(255) NOT NULL,
-    client_ts          VARCHAR(30)  NOT NULL,
+    client_ts          TIMESTAMP(6) WITH TIME ZONE NOT NULL,
     parent_ids         TEXT         NOT NULL DEFAULT '[]',
-    received_at        TIMESTAMP    NOT NULL
+    received_at        TIMESTAMP(6) WITH TIME ZONE NOT NULL
 );
 
-CREATE INDEX idx_maayo_channel_received_id ON maayo_mutation (channel, received_at, maayo_id);
+CREATE INDEX idx_maayo_channel_received_id ON maayo_mutations (channel, received_at, maayo_id);
+
+CREATE TABLE maayo_replay_clock (
+    id                 INTEGER      PRIMARY KEY,
+    last_received_at   TIMESTAMP(6) WITH TIME ZONE
+);
+
+INSERT INTO maayo_replay_clock (id, last_received_at)
+SELECT 1, MAX(received_at) FROM maayo_mutations;
 ```
 
 The logical schema works across SQL databases, but this DDL uses PostgreSQL-style identity syntax;
@@ -236,9 +260,45 @@ adapt identity and timestamp types in host-managed MySQL, SQLite, or H2 migratio
 adapter translates PostgreSQL/H2 SQLSTATE `23505` and MySQL/MariaDB error `1062` to the typed
 duplicate conflict without treating other integrity violations as duplicates.
 
+On an existing deployment, pause writers and log archival while applying the migration.
+Add and seed `maayo_replay_clock` as shown above, and keep microsecond precision on both
+receipt columns. If you have already archived higher receipts, initialize clock row `1`
+with the highest receipt ever issued. Resume writers and archival after all Spring writers
+use the new adapter. Keep the clock row during future archival. When Hibernate creates an
+empty clock table in development, the first append seeds it from the current log. Existing
+cursors keep the same timestamp and mutation-ID format.
+
+Server downgrade requires its own compatibility rehearsal with the authentic prior
+adapter and retained client cursors. Pause writes and archival before switching
+binaries, keep the mutation log and replay-clock table, and keep writes paused until
+that rehearsal verifies compatibility. Older writers do not maintain the clock.
+While they write, a receipt can become visible late or fall at or below a cursor
+already served by the ordered adapter, causing existing replicas to miss rows.
+
+Before re-upgrading after any older writer has run, pause writes and archival and
+raise the clock to at least the maximum of its existing value, the highest retained
+receipt, and the highest archived receipt. This protects new appends. Check
+affected replicas for missed mutations and recover them from a verified checkpoint
+where needed. Verify deployment grants and the archive watermark before resuming.
+The cached-browser rollback test covers switching client binaries against the same
+candidate server.
+
+The built-in adapter holds a row lock until its batch commits. A new batch always gets
+a receipt later than the last committed batch, even when
+the system clock stalls or moves backward. Duplicates keep their stored receipt. This
+serializes appends within a database while reads can run concurrently. For manual
+`JpaMaayoRepository` wiring, pass the matching `EntityManagerFactory` and JPA
+`PlatformTransactionManager` to enable the same behavior. When configuring the persistence
+unit manually, include `dev.maayo.spring.replay` in its entity scan.
+
 ---
 
 ## Testing
+
+Spring CI runs the PostgreSQL replay integration test against a disposable database.
+To run it locally, set `MAAYO_TEST_POSTGRES_URL` to an empty test database and provide
+`MAAYO_TEST_POSTGRES_USER` and `MAAYO_TEST_POSTGRES_PASSWORD` if needed. The test
+creates and drops tables in that database.
 
 ```kotlin
 @SpringBootTest

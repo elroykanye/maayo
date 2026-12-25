@@ -1,124 +1,107 @@
 name: Publish
 
 on:
-  push:
-    tags:
-      - 'v*'
+  pull_request:
+    paths:
+      - '.github/workflows/publish.yml'
+      - 'scripts/release/**'
   workflow_dispatch:
     inputs:
-      force_npm:
-        description: Publish every npm package version that is not yet in the registry
+      promote:
+        description: Promote the reviewed artifacts after release approval
         type: boolean
-        required: false
         default: false
 
+permissions:
+  contents: read
+  actions: read
+
 jobs:
-  detect-changes:
-    runs-on: ubuntu-latest
+  verify:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
     outputs:
-      any_npm: ${{ steps.check.outputs.any_npm }}
-      protocol: ${{ steps.check.outputs.protocol }}
-      client: ${{ steps.check.outputs.client }}
-      angular: ${{ steps.check.outputs.angular }}
-      react: ${{ steps.check.outputs.react }}
-      nest: ${{ steps.check.outputs.nest }}
-      express: ${{ steps.check.outputs.express }}
-      spring: ${{ steps.check.outputs.spring }}
+      approved: ${{ steps.manifest.outputs.approved }}
+      run: ${{ steps.manifest.outputs.run }}
+      ids: ${{ steps.manifest.outputs.ids }}
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
-      - name: Detect per-package changes since previous tag
-        id: check
+          persist-credentials: false
+      - name: Check fail-closed controls on synthetic artifacts
+        run: python3 -B scripts/release/test-promote.py
+      - name: Check read-only access to GitHub approval history
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: test "$(gh api "repos/elroykanye/maayo/actions/runs/$GITHUB_RUN_ID/approvals" --jq type)" = array
+      - name: Check manifest and source ancestry
+        id: manifest
+        run: python3 scripts/release/promote.py parameters >> "$GITHUB_OUTPUT"
+      - name: Read immutable bundle metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release/promote.py metadata > "$RUNNER_TEMP/maayo-bundles.json"
+      - uses: actions/download-artifact@v6
+        with:
+          github-token: ${{ github.token }}
+          repository: elroykanye/maayo
+          run-id: ${{ steps.manifest.outputs.run }}
+          artifact-ids: ${{ steps.manifest.outputs.ids }}
+          path: ${{ runner.temp }}/maayo-release-inputs
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Verify all bytes and rehearse Maven transfer to a disposable local directory
         run: |
-          if [ "${{ inputs.force_npm }}" = "true" ]; then
-            PROTOCOL=true
-            CLIENT=true
-            ANGULAR=true
-            REACT=true
-            NEST=true
-            EXPRESS=true
-            SPRING=false
-          else
-            PREV=$(git tag --sort=-version:refname | grep -E '^v[0-9]' | sed -n '2p')
-            changed() {
-              [ -z "$PREV" ] && echo true && return
-              [ -n "$(git diff --name-only "$PREV" HEAD -- "$1")" ] && echo true || echo false
-            }
-            PROTOCOL=$(changed packages/protocol)
-            CLIENT=$(changed packages/client)
-            ANGULAR=$(changed packages/angular)
-            REACT=$(changed packages/react)
-            NEST=$(changed packages/nest)
-            EXPRESS=$(changed packages/express)
-            SPRING=$(changed packages/spring)
-          fi
-          if [ "$PROTOCOL" = true ] || [ "$CLIENT" = true ] || [ "$ANGULAR" = true ] || \
-             [ "$REACT" = true ]    || [ "$NEST" = true ]   || [ "$EXPRESS" = true ]; then
-            ANY_NPM=true
-          else
-            ANY_NPM=false
-          fi
-          echo "protocol=$PROTOCOL"   >> "$GITHUB_OUTPUT"
-          echo "client=$CLIENT"       >> "$GITHUB_OUTPUT"
-          echo "angular=$ANGULAR"     >> "$GITHUB_OUTPUT"
-          echo "react=$REACT"         >> "$GITHUB_OUTPUT"
-          echo "nest=$NEST"           >> "$GITHUB_OUTPUT"
-          echo "express=$EXPRESS"     >> "$GITHUB_OUTPUT"
-          echo "spring=$SPRING"       >> "$GITHUB_OUTPUT"
-          echo "any_npm=$ANY_NPM"     >> "$GITHUB_OUTPUT"
+          python3 scripts/release/promote.py verify-local-maven \
+            --artifacts "$RUNNER_TEMP/maayo-release-inputs" \
+            --archive-metadata "$RUNNER_TEMP/maayo-bundles.json" \
+            --local-maven "$RUNNER_TEMP/maayo-local-maven"
 
-  publish-npm:
-    needs: detect-changes
-    if: needs.detect-changes.outputs.any_npm == 'true'
-    runs-on: ubuntu-latest
+  promote:
+    needs: verify
+    if: github.event_name == 'workflow_dispatch' && inputs.promote && needs.verify.outputs.approved == 'true' && startsWith(github.ref, 'refs/tags/v')
+    environment: release
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
+      actions: read
       id-token: write
-    steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-        with:
-          version: latest
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: pnpm
-          registry-url: https://registry.npmjs.org
-      - name: Use current npm trusted-publishing client
-        run: npm install --global npm@latest
-      - run: pnpm install
-      - run: pnpm build
-      - run: pnpm test:pack
-      - if: needs.detect-changes.outputs.protocol == 'true'
-        run: node scripts/publish-npm-package.mjs packages/protocol
-      - if: needs.detect-changes.outputs.client == 'true'
-        run: node scripts/publish-npm-package.mjs packages/client
-      - if: needs.detect-changes.outputs.angular == 'true'
-        run: node scripts/publish-npm-package.mjs packages/angular
-      - if: needs.detect-changes.outputs.react == 'true'
-        run: node scripts/publish-npm-package.mjs packages/react
-      - if: needs.detect-changes.outputs.nest == 'true'
-        run: node scripts/publish-npm-package.mjs packages/nest
-      - if: needs.detect-changes.outputs.express == 'true'
-        run: node scripts/publish-npm-package.mjs packages/express
-
-  publish-spring:
-    needs: detect-changes
-    if: needs.detect-changes.outputs.spring == 'true'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
       packages: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Read immutable bundle metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release/promote.py metadata > "$RUNNER_TEMP/maayo-bundles.json"
+      - uses: actions/download-artifact@v6
+        with:
+          github-token: ${{ github.token }}
+          repository: elroykanye/maayo
+          run-id: ${{ needs.verify.outputs.run }}
+          artifact-ids: ${{ needs.verify.outputs.ids }}
+          path: ${{ runner.temp }}/maayo-release-inputs
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
       - uses: actions/setup-java@v4
         with:
-          java-version: 17
           distribution: temurin
-      - uses: gradle/actions/setup-gradle@v4
-      - run: chmod +x gradlew && ./gradlew publish
-        working-directory: packages/spring
-    env:
-      GITHUB_ACTOR: ${{ github.actor }}
-      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          java-version: 17
+      - name: Reverify and upload the reviewed files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/release/promote.py publish \
+            --artifacts "$RUNNER_TEMP/maayo-release-inputs" \
+            --archive-metadata "$RUNNER_TEMP/maayo-bundles.json"

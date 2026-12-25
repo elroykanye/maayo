@@ -11,12 +11,16 @@ export type {
   Cursor,
   ChangesResponse,
   ChangesQuery,
+  RetainedReplay,
+  RetainedReplayRequest,
 } from './changes';
 
 export type { SyncPolicy, EntitySchema, SchemaResponse } from './schema';
 export { SYSTEM_AUTHOR } from './schema';
 export {
   CHECKPOINT_PROTOCOL_VERSION,
+  CANONICAL_CHECKPOINT_PROTOCOL_VERSION,
+  isCheckpointProtocolVersion,
   CHECKPOINT_REQUIRED,
   isCheckpointEnvelope,
   isCheckpointRequiredResponse,
@@ -25,6 +29,9 @@ export {
   SNAPSHOT_PACK_PROTOCOL_VERSION,
   buildSnapshotPack,
   verifySnapshotPack,
+  verifySnapshotPackManifest,
+  verifySnapshotPackChunk,
+  verifySnapshotPackContents,
   snapshotPackCacheKey,
   isSnapshotPackManifest,
 } from './snapshot-pack';
@@ -53,6 +60,7 @@ export type {
   CheckpointIntegrity,
   CheckpointEnvelope,
   CheckpointProviderContext,
+  CheckpointProtocolVersion,
   CheckpointProvider,
   CheckpointRequiredResponse,
 } from './checkpoint';
@@ -61,3 +69,6 @@ export {
   DuplicateMutationError,
   isDuplicateMutationError,
 } from './errors';
+
+export { canonicalJson } from './canonical-json';
+export { INVALID_MUTATION, INVALID_MUTATION_PAYLOAD, readMutationBatch, validateMutation } from './mutation-validation';

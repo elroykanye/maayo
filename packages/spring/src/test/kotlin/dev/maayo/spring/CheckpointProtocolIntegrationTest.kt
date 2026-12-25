@@ -31,6 +31,27 @@ class CheckpointProtocolIntegrationTest {
     private val resolver = DefaultCheckpointProjectionResolver()
 
     @Test
+    fun `retained replay respects the page limit when a provider returns extra rows`() {
+        val repository = RecordingRepository()
+        val rows = (1..3).map { index ->
+            saved("m-$index", "student-$index", "CREATE", """{"name":"Student $index"}""", index.toLong())
+        }
+        val mvc = changesMvc(repository, FixedProvider(replay = RetainedReplay.Available(rows)))
+
+        mvc.get("/sync/changes") {
+            param("channel", "org:one")
+            param("limit", "1")
+        }.andExpect {
+            status { isOk() }
+            jsonPath("$.mutations.length()") { value(1) }
+            jsonPath("$.mutations[0].id") { value("m-1") }
+            jsonPath("$.cursor.lastMutationId") { value("m-1") }
+            jsonPath("$.hasMore") { value(true) }
+        }
+        assertEquals(0, repository.readCount)
+    }
+
+    @Test
     fun `stale replay returns explicit CHECKPOINT_REQUIRED without reading an unsafe tail`() {
         val repository = RecordingRepository()
         val floor = Cursor("01HFLOOR000000000000000001", "2026-09-01T00:00:00Z")
@@ -218,6 +239,49 @@ class CheckpointProtocolIntegrationTest {
     private fun checkpointMvc(provider: CheckpointProvider): MockMvc = MockMvcBuilders.standaloneSetup(
         CheckpointController(provider, PermitAllChannelAuthorizer(), resolver, mapper),
     ).build()
+
+    @Test
+    fun `negotiated checkpoint agrees with the TypeScript fixture`() {
+        val expected = javaClass.getResourceAsStream("/checkpoint-wire-v2.json")!!.use { mapper.readTree(it) }
+        val provider = FixedProvider(snapshot = CheckpointSnapshot(
+            schemaVersion = "1",
+            throughCursor = Cursor("m-checkpoint", "2026-09-01T00:00:00Z"),
+            rows = listOf(CheckpointRow(
+                entityType = "Student",
+                entityId = "s-1",
+                payload = """{"name":"Élodie","grades":{"final":80.0,"Quiz":1e-6,"essay":[72,1e-7]}}""",
+                mergeMetadata = mapOf(
+                    "policy" to "LWW", "clientTs" to "2026-09-01T00:00:00Z",
+                    "deviceId" to "d-1", "mutationId" to "m-checkpoint",
+                    "details" to mapOf("fields" to listOf("Quiz", "essay"), "active" to true),
+                ),
+            )),
+        ))
+        val controller = CheckpointController(
+            provider, PermitAllChannelAuthorizer(),
+            CheckpointProjectionResolver { _, _, _ ->
+                CheckpointProjection("default", "role:teacher:v3", "grants:v1")
+            },
+            mapper,
+        )
+        val mvc = MockMvcBuilders.standaloneSetup(controller).build()
+        val response = mvc.get("/sync/checkpoint") {
+            param("channel", "org:1")
+            param("checkpointVersion", "2")
+        }.andExpect { status { isOk() } }.andReturn().response
+        val body = mapper.readTree(response.contentAsByteArray)
+        assertEquals(2, body["protocolVersion"].asInt())
+        assertEquals(expected["integrity"], body["integrity"])
+        assertEquals(expected["mergeMetadata"], body["mergeMetadata"])
+
+        mvc.get("/sync/checkpoint") {
+            param("channel", "org:1")
+            header(HttpHeaders.IF_NONE_MATCH, response.getHeader(HttpHeaders.ETAG)!!)
+        }.andExpect {
+            status { isOk() }
+            jsonPath("$.protocolVersion") { value(1) }
+        }
+    }
 
     private fun changesMvc(repository: MaayoRepository, provider: CheckpointProvider): MockMvc =
         MockMvcBuilders.standaloneSetup(

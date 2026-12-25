@@ -1,10 +1,15 @@
 import {
-  verifySnapshotPack,
+  isSnapshotPackManifest,
+  verifySnapshotPackManifest,
+  verifySnapshotPackChunk,
+  verifySnapshotPackContents,
   type SnapshotPackChunk,
   type SnapshotPackChunkReference,
   type SnapshotPackManifest,
 } from '@maayo/protocol';
 import { readReplicaGeneration, type MaayoDatabase } from './database';
+import { fetchWithTimeout } from './transport';
+import { SyncHttpError } from './pull';
 import {
   CHECKPOINT_PROTOCOL_VERSION,
   installVerifiedCheckpointChunks,
@@ -18,8 +23,33 @@ export interface SnapshotChunkCache {
 
 export class MemorySnapshotChunkCache implements SnapshotChunkCache {
   private readonly chunks = new Map<string, SnapshotPackChunk>();
-  async get(digest: string): Promise<SnapshotPackChunk | undefined> { return this.chunks.get(digest); }
-  async put(chunk: SnapshotPackChunk): Promise<void> { this.chunks.set(chunk.digest, chunk); }
+
+  constructor(private readonly maxChunks = 256) {
+    if (!Number.isSafeInteger(maxChunks) || maxChunks < 1) {
+      throw new Error('Snapshot chunk cache capacity must be a positive integer');
+    }
+  }
+
+  async get(digest: string): Promise<SnapshotPackChunk | undefined> {
+    const chunk = this.chunks.get(digest);
+    if (!chunk) return;
+    this.chunks.delete(digest);
+    this.chunks.set(digest, chunk);
+    return chunk;
+  }
+
+  async put(chunk: SnapshotPackChunk): Promise<void> {
+    this.chunks.delete(chunk.digest);
+    this.chunks.set(chunk.digest, chunk);
+    if (this.chunks.size <= this.maxChunks) return;
+
+    const oldest = this.chunks.keys().next();
+    if (!oldest.done) this.chunks.delete(oldest.value);
+  }
+
+  clear(): void {
+    this.chunks.clear();
+  }
 }
 
 export interface SnapshotPackInstallOptions extends CheckpointInstallOptions {
@@ -50,7 +80,16 @@ export interface SnapshotPackHttpOptions extends SnapshotPackInstallOptions {
   tenantId: string;
   headers?: Record<string, string> | (() => Record<string, string> | Promise<Record<string, string>>);
   fetch?: typeof globalThis.fetch;
-  signal?: AbortSignal;
+  /** Deadline for each manifest or chunk response, including its body. Defaults to 30 seconds. */
+  requestTimeoutMs?: number;
+}
+
+class SnapshotPackHttpError extends SyncHttpError {
+  constructor(resource: 'manifest' | 'chunk', response: Response) {
+    super('pull', response.status, response.statusText);
+    this.name = 'SnapshotPackHttpError';
+    this.message = `Snapshot ${resource} request failed: ${response.status}`;
+  }
 }
 
 /** Download a projection-bound manifest and its missing chunks, then atomically activate it. */
@@ -63,46 +102,56 @@ export async function installSnapshotPackFromHttp(
   const headers = typeof options.headers === 'function' ? await options.headers() : (options.headers ?? {});
   const manifestUrl = new URL(`${options.baseUrl.replace(/\/$/, '')}/sync/snapshot-packs/manifest`);
   manifestUrl.searchParams.set('channel', options.expectedChannel);
-  const manifestResponse = await fetcher(manifestUrl, { headers, signal: options.signal });
-  if (!manifestResponse.ok) throw new Error(`Snapshot manifest request failed: ${manifestResponse.status}`);
-  const manifest = await manifestResponse.json() as SnapshotPackManifest;
+  const body = await fetchWithTimeout<unknown>(manifestUrl, { headers, signal: options.signal }, async (response) => {
+    if (!response.ok) throw new SnapshotPackHttpError('manifest', response);
+    return response.json();
+  }, options.requestTimeoutMs, fetcher);
+  if (!isSnapshotPackManifest(body)) throw new Error('Invalid snapshot pack manifest');
+  const manifest = structuredClone(body);
   if (manifest.identity.tenantId !== options.tenantId) throw new Error('Snapshot pack tenant mismatch');
   await installSnapshotPack(db, manifest, async (reference, _index, signal) => {
     const chunkUrl = new URL(`${options.baseUrl.replace(/\/$/, '')}/sync/snapshot-packs/chunks/${reference.digest}`);
     chunkUrl.searchParams.set('channel', options.expectedChannel);
     if (!manifest.deliveryToken) throw new Error('Snapshot pack manifest has no delivery token');
     chunkUrl.searchParams.set('token', manifest.deliveryToken);
-    const response = await fetcher(chunkUrl, { headers, signal });
-    if (!response.ok) throw new Error(`Snapshot chunk request failed: ${response.status}`);
-    return response.json() as Promise<SnapshotPackChunk>;
+    return fetchWithTimeout<SnapshotPackChunk>(chunkUrl, { headers, signal }, async (response) => {
+      if (!response.ok) throw new SnapshotPackHttpError('chunk', response);
+      return response.json();
+    }, options.requestTimeoutMs, fetcher);
   }, { ...options, expectedGeneration }, options.signal);
   return manifest;
 }
 
 export async function installSnapshotPack(
   db: MaayoDatabase,
-  manifest: SnapshotPackManifest,
+  input: SnapshotPackManifest,
   fetchChunk: SnapshotChunkFetcher,
   options: SnapshotPackInstallOptions,
-  signal?: AbortSignal,
+  signal: AbortSignal | undefined = options.signal,
 ): Promise<void> {
-  assertExpectedIdentity(manifest, options);
+  signal?.throwIfAborted();
+  // Transport and cache callbacks may retain their inputs across asynchronous work.
+  const manifest = structuredClone(input);
   const expectedGeneration = options.expectedGeneration ?? await readReplicaGeneration(db, options.expectedChannel);
   const events: SnapshotPackInstallPhaseEvent[] = [];
-  let started = nowMs();
+  const started = nowMs();
+  await verifySnapshotPackManifest(manifest, options.now);
+  const manifestVerificationMs = nowMs() - started;
+  assertExpectedIdentity(manifest, options);
+
+  const fetching = nowMs();
   const chunks = await acquireChunks(
-    manifest.chunks,
+    manifest,
     fetchChunk,
     options.cache,
     normalizeConcurrency(options.concurrency),
     signal,
   );
-  events.push(phaseEvent('acquire', nowMs() - started, chunks));
+  events.push(phaseEvent('acquire', nowMs() - fetching, chunks));
   signal?.throwIfAborted();
-  started = nowMs();
-  await verifySnapshotPack(manifest, chunks, options.now);
-  events.push(phaseEvent('verify', nowMs() - started, chunks));
-  signal?.throwIfAborted();
+  const checkingContents = nowMs();
+  verifySnapshotPackContents(manifest, chunks, options.now);
+  events.push(phaseEvent('verify', manifestVerificationMs + nowMs() - checkingContents, chunks));
   const activationMetrics = await installVerifiedCheckpointChunks(db, {
     protocolVersion: CHECKPOINT_PROTOCOL_VERSION,
     schemaVersion: manifest.identity.schemaVersion,
@@ -110,7 +159,7 @@ export async function installSnapshotPack(
     projectionKey: manifest.identity.projectionKey,
     projectionRevision: manifest.identity.projectionRevision,
     throughCursor: manifest.identity.throughCursor,
-  }, chunks, { ...options, expectedGeneration });
+  }, chunks, { ...options, signal, expectedGeneration, supportedProtocolVersion: CHECKPOINT_PROTOCOL_VERSION });
   for (const metric of activationMetrics) {
     events.push(phaseEvent(metric.phase, metric.durationMs, chunks));
   }
@@ -139,29 +188,72 @@ function nowMs(): number {
 }
 
 async function acquireChunks(
-  references: readonly SnapshotPackChunkReference[],
+  manifest: SnapshotPackManifest,
   fetchChunk: SnapshotChunkFetcher,
   cache: SnapshotChunkCache | undefined,
   concurrency: number,
   signal?: AbortSignal,
 ): Promise<SnapshotPackChunk[]> {
-  const result = new Array<SnapshotPackChunk>(references.length);
+  const controller = new AbortController();
+  const download = controller.signal;
+  const abortDownload = () => controller.abort(signal?.reason);
+  if (signal?.aborted) abortDownload();
+  else signal?.addEventListener('abort', abortDownload, { once: true });
+
+  const result = new Array<SnapshotPackChunk>(manifest.chunks.length);
   let nextIndex = 0;
   const worker = async (): Promise<void> => {
-    while (true) {
-      const index = nextIndex;
-      nextIndex += 1;
-      if (index >= references.length) return;
-      signal?.throwIfAborted();
-      const reference = references[index];
-      const cached = await cache?.get(reference.digest);
-      const chunk = cached ?? await fetchChunk(reference, index, signal);
+    while (nextIndex < manifest.chunks.length) {
+      download.throwIfAborted();
+      const index = nextIndex++;
+      const reference = manifest.chunks[index];
+      const cached = cache ? await readVerifiedCache(cache, manifest, index) : undefined;
+      download.throwIfAborted();
+      if (cached) {
+        result[index] = cached;
+        continue;
+      }
+
+      const chunk = structuredClone(await fetchChunk(structuredClone(reference), index, download));
+      download.throwIfAborted();
+      await verifySnapshotPackChunk(manifest, chunk, index);
+      download.throwIfAborted();
       result[index] = chunk;
-      if (!cached) await cache?.put(chunk);
+      if (cache) {
+        try {
+          await cache.put(structuredClone(chunk));
+        } catch {
+          // A full or unavailable cache does not prevent activation.
+        }
+      }
     }
   };
-  await Promise.all(Array.from({ length: Math.min(concurrency, references.length) }, worker));
-  return result;
+  try {
+    await Promise.all(Array.from({ length: Math.min(concurrency, manifest.chunks.length) }, worker));
+    return result;
+  } catch (error) {
+    controller.abort(error);
+    throw error;
+  } finally {
+    signal?.removeEventListener('abort', abortDownload);
+  }
+}
+
+async function readVerifiedCache(
+  cache: SnapshotChunkCache,
+  manifest: SnapshotPackManifest,
+  index: number,
+): Promise<SnapshotPackChunk | undefined> {
+  try {
+    const cached = await cache.get(manifest.chunks[index].digest);
+    if (!cached) return;
+    const chunk = structuredClone(cached);
+    await verifySnapshotPackChunk(manifest, chunk, index);
+    return chunk;
+  } catch {
+    // Missing or unreadable content can be downloaded again from the current manifest.
+    return undefined;
+  }
 }
 
 function assertExpectedIdentity(manifest: SnapshotPackManifest, options: SnapshotPackInstallOptions): void {

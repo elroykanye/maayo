@@ -237,9 +237,10 @@ describe('SyncEngine checkpoint sync', () => {
     }
   });
 
-  it('installs a fresh checkpoint before tailing concurrent changes', async () => {
+  it.each([1, 2] as const)('installs a fresh version %i checkpoint before tailing concurrent changes', async (version) => {
     const calls: string[] = [];
     const checkpoint = await checkpointEnvelope({
+      protocolVersion: version,
       throughCursor: { lastMutationId: 'm-checkpoint', lastReceivedAt: '2026-09-01T00:00:00.000Z' },
       rows: [
         { entityType: 'Student', entityId: 's-1', payload: { id: 's-1', name: 'Ada' } },
@@ -289,7 +290,7 @@ describe('SyncEngine checkpoint sync', () => {
 
     await engine.sync();
 
-    expect(calls[0]).toBe('/sync/checkpoint?channel=org%3A1');
+    expect(calls[0]).toBe('/sync/checkpoint?channel=org%3A1&checkpointVersion=2');
     expect(await engine.db.table('Student').toArray()).toEqual([
       { id: 's-1', name: 'Ada' },
       { id: 's-2', name: 'Grace' },

@@ -2,7 +2,7 @@
 
 > *Maayo* (Fulfulde: "river") — offline-first data sync between a local device store and any backend.
 
-Maayo is for applications that need to work without a network connection. Local writes are stored immediately in IndexedDB and synced to the server whenever connectivity is available. The server side is two HTTP endpoints — implement them on any backend with any database.
+Maayo is for applications that need to work without a network connection. Local writes are stored immediately in IndexedDB and synced to the server whenever connectivity is available. The base protocol uses two HTTP endpoints, and backends can add checkpoint or snapshot pack endpoints for recovery after log retention.
 
 **This is not a general-purpose data layer.** Maayo is specifically for the offline-first pull-sync pattern:
 
@@ -18,14 +18,17 @@ Maayo is for applications that need to work without a network connection. Local 
 | [`@maayo/client`](./packages/client.md) | Core client: outbox, push/pull engine, ULID |
 | [`@maayo/angular`](./packages/angular.md) | Angular adapter: signals, DI wiring |
 | [`@maayo/react`](./packages/react.md) | React adapter: SyncProvider, hooks |
-| [`@maayo/spring`](./packages/spring.md) | Spring Boot server adapter |
+| [`dev.maayo:maayo-spring`](./packages/spring.md) | Spring Boot server adapter |
+| [`@maayo/express`](../packages/express/README.md) | Express server adapter |
+| [`@maayo/nest`](../packages/nest/README.md) | NestJS server adapter |
 
 ## Guides
 
 - [Getting Started](./getting-started.md)
 - [Core Concepts](./concepts.md)
 - [Protocol Specification](./protocol.md)
-- [Architecture & Roadmap](./architecture.md)
+- [Architecture and integration](./architecture.md)
+- [Runnable Field Notes app](../apps/offline-notes/README.md)
 
 ## Flow
 
@@ -39,4 +42,4 @@ apply to local tables ←
 update cursor ←
 ```
 
-Push and pull are independent loops. A device can be offline for days, queue hundreds of writes, and sync cleanly when it reconnects.
+A sync cycle pushes queued writes first, then pulls and applies remote pages. Configure checkpoint or snapshot pack recovery when the server prunes its mutation log.
