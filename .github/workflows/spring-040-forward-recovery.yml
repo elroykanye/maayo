@@ -1,0 +1,68 @@
+name: Qualify synthetic Spring forward recovery
+
+on:
+  push:
+    branches: [verification/spring-040-forward-recovery]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  migration:
+    if: github.repository == 'elroykanye/maayo' && github.event.created && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify retained archive IDs, sources, and digests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          pin() {
+            local run=$1 id=$2 digest=$3 source=$4
+            gh api "repos/elroykanye/maayo/actions/runs/$run/artifacts" | jq -e \
+              --argjson run "$run" --argjson id "$id" --arg digest "$digest" --arg source "$source" \
+              '.artifacts | any(.id == $id and .digest == $digest and (.expired == false)
+                and .workflow_run.id == $run and .workflow_run.head_sha == $source)'
+          }
+          pin 51804445854 17855747213 sha256:aae6da103f52fae392b6b779e83454039a914d0a6bc4842685ae3d17cf34fbd2 \
+            cd16a26e2bdd27863a879840c23c5007381bcf29
+          pin 51784099838 17847689788 sha256:0b7ec712738531bc01b5aa16462af955bab8a350ad786460e0680449ee9f42fa \
+            eb284b13b7a3ac393d2768c855aa42f7640a494f
+      - uses: actions/download-artifact@v6
+        with:
+          github-token: ${{ github.token }}
+          repository: elroykanye/maayo
+          run-id: 51804445854
+          artifact-ids: '17855747213'
+          path: ${{ runner.temp }}/maayo-prior
+      - uses: actions/download-artifact@v6
+        with:
+          github-token: ${{ github.token }}
+          repository: elroykanye/maayo
+          run-id: 51784099838
+          artifact-ids: '17847689788'
+          path: ${{ runner.temp }}/maayo-candidate
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Rehearse intact restart and quiesced restore
+        env:
+          PRIOR_INPUT: ${{ runner.temp }}/maayo-prior
+          CANDIDATE_INPUT: ${{ runner.temp }}/maayo-candidate
+          MAAYO_MIGRATION_EVIDENCE: ${{ runner.temp }}/maayo-populated-evidence
+        run: bash scripts/ci/populated-migration/run.sh
+      - name: Retain synthetic forward recovery receipts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: synthetic-spring-040-forward-recovery-${{ github.sha }}
+          path: ${{ runner.temp }}/maayo-populated-evidence/
+          if-no-files-found: ignore

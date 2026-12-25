@@ -1,8 +1,8 @@
 plugins { id 'java' }
 
 def phase = providers.environmentVariable('MAAYO_MIGRATION_PHASE').get()
-assert phase in ['baseline', 'cutover', 'rollback']
-def version = phase == 'cutover' ? '0.4.0' : '0.3.3'
+assert phase in ['baseline', 'cutover', 'archive-seed', 'restart', 'restore', 'reopen']
+def version = phase == 'baseline' ? '0.3.3' : '0.4.0'
 def inputRepository = providers.environmentVariable('MAAYO_MAVEN_ROOT').get()
 
 repositories {
@@ -29,6 +29,14 @@ dependencies {
     implementation 'org.jetbrains.kotlin:kotlin-reflect:2.1.21'
     runtimeOnly 'org.postgresql:postgresql:42.7.14'
     testImplementation 'org.springframework.boot:spring-boot-starter-test:3.4.5'
+}
+
+sourceSets.test.java {
+    if (phase in ['baseline', 'cutover']) {
+        exclude '**/ForwardRecoveryTest.java'
+    } else {
+        exclude '**/PopulatedMigrationTest.java'
+    }
 }
 
 test {
