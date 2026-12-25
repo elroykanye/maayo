@@ -18,7 +18,10 @@ Requires Spring Boot 3.x, Java 17+.
 
 ### Path 1: already using Spring Data JPA (zero config)
 
-Add the dependency. A `maayo_mutation` table is created automatically via Hibernate DDL and the two controllers register. Nothing else needed.
+Add the dependency and include Spring Data JPA. When Hibernate is configured to manage the
+schema, it can create `maayo_mutations` and `maayo_replay_clock` for development. With
+schema validation or external schema management, provision both tables before starting
+the adapter. See [JPA schema](#jpa-schema-when-using-the-built-in-jpa-adapter).
 
 ### Path 2: bring your own SQL store (PostgreSQL example)
 
@@ -173,6 +176,11 @@ constraint or index, including `maayoId` in the MongoDB example. The JPA reposit
 insert in an isolated transaction, reads committed winners after a uniqueness conflict, and retries
 only remaining IDs. Unrelated persistence failures remain visible.
 
+The JDBC and Mongo examples illustrate insert-or-read behavior and compound cursor
+queries. Their wall-clock receipt allocation does not order concurrent commits.
+A custom repository must coordinate receipt assignment and commit order when concurrent
+writers can otherwise make a lower receipt visible after a reader advances its cursor.
+
 For an application-owned database effect, use a custom `MaayoRepository` that stores the
 mutation ID and receipt and updates the application state in the same transaction. Apply the
 effect only when the ID is newly inserted. On retry, read the original receipt from the database.
@@ -259,6 +267,21 @@ with the highest receipt ever issued. Resume writers and archival after all Spri
 use the new adapter. Keep the clock row during future archival. When Hibernate creates an
 empty clock table in development, the first append seeds it from the current log. Existing
 cursors keep the same timestamp and mutation-ID format.
+
+Server downgrade requires its own compatibility rehearsal with the authentic prior
+adapter and retained client cursors. Pause writes and archival before switching
+binaries, keep the mutation log and replay-clock table, and keep writes paused until
+that rehearsal verifies compatibility. Older writers do not maintain the clock.
+While they write, a receipt can become visible late or fall at or below a cursor
+already served by the ordered adapter, causing existing replicas to miss rows.
+
+Before re-upgrading after any older writer has run, pause writes and archival and
+raise the clock to at least the maximum of its existing value, the highest retained
+receipt, and the highest archived receipt. This protects new appends. Check
+affected replicas for missed mutations and recover them from a verified checkpoint
+where needed. Verify deployment grants and the archive watermark before resuming.
+The cached-browser rollback test covers switching client binaries against the same
+candidate server.
 
 The built-in adapter holds a row lock until its batch commits. A new batch always gets
 a receipt later than the last committed batch, even when
