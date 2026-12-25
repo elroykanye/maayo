@@ -23,8 +23,10 @@ trap 'rm -rf -- "$scratch"' EXIT
 (
     cd "$scratch"
     base=https://registry.npmjs.org
-    for package in @maayo/client/-/maayo-client-0.3.6 @maayo/protocol/-/maayo-protocol-0.3.3 dexie/-/dexie-4.4.7 dexie/-/dexie-4.4.3; do
-        curl -fsS --max-time 30 -o "${package##*/}.tgz" "$base/$package.tgz"
+    curl -fsS --max-time 30 -o maayo-client-0.3.6.tgz "$base/@maayo/client/-/client-0.3.6.tgz"
+    curl -fsS --max-time 30 -o maayo-protocol-0.3.3.tgz "$base/@maayo/protocol/-/protocol-0.3.3.tgz"
+    for version in 4.4.7 4.4.3; do
+        curl -fsS --max-time 30 -o "dexie-$version.tgz" "$base/dexie/-/dexie-$version.tgz"
     done
     sha256sum -c "$fixture/public.SHA256SUMS"
 ) | tee "$EVIDENCE_DIR/public-verification.txt"
