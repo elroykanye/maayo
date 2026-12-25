@@ -294,9 +294,11 @@ missed rows.
 
 The exact Spring 0.4.0 candidate passed a synthetic restart on intact PostgreSQL
 16.16 and a restore into a separate database from a backup taken with writers
-paused. Both recovered the same tied-page replay, archived checkpoint and
-replay clock. The first reopened hot-channel write landed once, one microsecond
-above the archived receipt. The archive channel stayed write-fenced throughout.
+paused. Both recovered the same tied-page replay from a JDBC-derived cursor,
+archived checkpoint and replay clock. With the fixture clock set ahead of wall
+time, the first reopened hot-channel write landed once, one microsecond above
+the archived receipt. After the archive row was seeded, the archive channel
+remained write-fenced through restart, restore and reopening the hot channel.
 The rehearsal covered an HTTP checkpoint response and tail replay against a
 synthetic archive. Qualify the deployment's backup, archive provider, grants
 and checkpoint behavior before production recovery.
