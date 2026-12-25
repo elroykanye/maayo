@@ -37,3 +37,11 @@ test {
     inputs.property('browserAbortsUpgrade', providers.environmentVariable('MAAYO_BROWSER_ABORT_UPGRADE').orElse(''))
     systemProperty 'candidate.jar', new File(System.getenv('MAAYO_MAVEN_ROOT'), 'dev/maayo/maayo-spring/0.4.0/maayo-spring-0.4.0.jar').absolutePath
 }
+
+tasks.register('resolveFixtureRuntime') {
+    doLast {
+        def files = configurations.testRuntimeClasspath.resolve()
+        assert !files.isEmpty()
+        println "Resolved ${files.size()} runtime files for the packaged fixture"
+    }
+}

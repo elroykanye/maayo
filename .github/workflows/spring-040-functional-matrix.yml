@@ -2,7 +2,7 @@ name: Exercise retained Spring 0.4.0 workload matrix
 
 on:
   push:
-    branches: [verification/spring-040-functional-matrix-replacement]
+    branches: [verification/spring-040-functional-matrix-audited]
 
 permissions:
   actions: read
