@@ -54,7 +54,7 @@ class BoundedWorkloadTest {
     private static final String CHANNEL = "org:m3-baseline";
     private static final long MIB = 1024L * 1024;
 
-    @SpringBootConfiguration @EnableAutoConfiguration @Import(PushTiming.BodyBoundaries.class)
+    @SpringBootConfiguration @EnableAutoConfiguration @Import({PushTiming.BodyBoundaries.class, ColdStageProbe.class})
     static class App {
         @Bean FilterRegistrationBean<Filter> fixturePushFilter(BoundedWorkloadTest.TraceHolder holder) {
             return holder.filter();
@@ -67,6 +67,8 @@ class BoundedWorkloadTest {
 
     static final class TraceHolder {
         private volatile PushTiming current;
+
+        PushTiming current() { return current; }
 
         FilterRegistrationBean<Filter> filter() {
             // The delegate is replaced between cold and warm profiles.
@@ -127,6 +129,7 @@ class BoundedWorkloadTest {
         jdbc.execute("truncate fixture_credit_effects, maayo_mutations, maayo_replay_clock");
         var sustained = runProfile("sustained", database, evidence.resolve("sustained.json"), false, 240);
         json.writeValue(evidence.resolve("recorder-calibration.json").toFile(), PushTiming.calibrate());
+        json.writeValue(evidence.resolve("diagnostic-overhead.json").toFile(), PushTiming.calibrateDiagnostic());
         assertAll("Release-form workload matrix",
             () -> verifyThresholds("cold", cold),
             () -> verifyThresholds("warm", warm),
@@ -135,7 +138,7 @@ class BoundedWorkloadTest {
 
     private RunLimits runProfile(String startState, String database, Path output, boolean probeEnabled, int writesPerProducer)
         throws Exception {
-        var timing = new PushTiming();
+        var timing = new PushTiming(startState);
         holder.current = timing;
         originals.clear();
         acknowledgements.clear();

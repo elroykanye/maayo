@@ -1,8 +1,8 @@
-name: Exercise retained Spring 0.4.0 workload matrix
+name: Diagnose retained Spring 0.4.0 cold push stages
 
 on:
   push:
-    branches: [verification/spring-040-functional-matrix-audited]
+    branches: [verification/spring-040-cold-stage-probe]
 
 permissions:
   actions: read
@@ -42,6 +42,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: spring-040-functional-matrix-${{ github.sha }}
+          name: spring-040-cold-stage-probe-${{ github.sha }}
           path: scripts/ci/release-functional-matrix/receipts/
           if-no-files-found: ignore

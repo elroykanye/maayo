@@ -42,11 +42,19 @@ final class PushTiming {
     private static final ThreadLocal<RepositoryTrace> ACTIVE_REPOSITORY = new ThreadLocal<>();
 
     private final AtomicInteger next = new AtomicInteger();
+    private final AtomicInteger nextDiagnostic = new AtomicInteger();
+    private final ConcurrentLinkedQueue<Map<String, Object>> diagnosticEvents = new ConcurrentLinkedQueue<>();
     private final AtomicInteger nextRepositoryCall = new AtomicInteger();
     private final Set<String> issued = ConcurrentHashMap.newKeySet();
     private final ConcurrentLinkedQueue<Map<String, Object>> events = new ConcurrentLinkedQueue<>();
     private final ConcurrentLinkedQueue<Map<String, Object>> transactionEvents = new ConcurrentLinkedQueue<>();
     private final long origin = System.nanoTime();
+    private final boolean diagnosticProfile;
+
+    PushTiming() { this(""); }
+
+    PushTiming(String profile) { diagnosticProfile = "cold".equals(profile) || "warm".equals(profile); }
+
 
     String open(Long scheduled, Long awake) {
         var id = "push-%02d".formatted(next.incrementAndGet());
@@ -60,6 +68,39 @@ final class PushTiming {
 
     void mark(String id, String mark, long stamp) {
         events.add(event(id, mark, stamp));
+    }
+
+    private boolean diagnosticRequest(String id) {
+        return diagnosticProfile && ("push-01".equals(id) || "push-02".equals(id));
+    }
+
+    void diagnosticBoundary(String id, String mark) {
+        if (diagnosticRequest(id) && issued.contains(id)) {
+            diagnosticEvents.add(event(id, mark, System.nanoTime()));
+        }
+    }
+
+    static boolean diagnosticActive() {
+        var active = ACTIVE.get();
+        return active != null && active.timing().diagnosticRequest(active.id());
+    }
+
+    static DiagnosticSpan diagnosticStart(String category) {
+        var active = ACTIVE.get();
+        if (active == null || !active.timing().diagnosticRequest(active.id())) return null;
+        var span = new DiagnosticSpan(active, active.timing().nextDiagnostic.incrementAndGet(), category);
+        span.record("start", false);
+        return span;
+    }
+
+    record DiagnosticSpan(RequestTrace request, int spanId, String category) {
+        void record(String edge, boolean failed) {
+            var row = request.timing().event(request.id(), edge, System.nanoTime());
+            row.put("span", spanId);
+            row.put("category", category);
+            row.put("failed", failed);
+            request.timing().diagnosticEvents.add(row);
+        }
     }
 
     void complete(String id, long stamp, int status) {
@@ -80,6 +121,8 @@ final class PushTiming {
         var eventList = events.stream().toList();
         json.writerWithDefaultPrettyPrinter().writeValue(output.toFile(), Map.of(
             "schema", 1, "clock", "jvm-monotonic-ns", "profile", profile, "mode", "fixture", "events", eventList));
+        json.writerWithDefaultPrettyPrinter().writeValue(output.resolveSibling(profile + "-cold-stage-probe.json").toFile(),
+            Map.of("schema", 1, "clock", "jvm-monotonic-ns", "profile", profile, "events", diagnosticEvents));
         json.writerWithDefaultPrettyPrinter().writeValue(output.resolveSibling(profile + "-transaction-timing.json").toFile(),
             Map.of("schema", 1, "clock", "jvm-monotonic-ns", "profile", profile,
                 "events", transactionEvents.stream().toList()));
@@ -212,6 +255,57 @@ final class PushTiming {
         Arrays.sort(elapsed);
         return Map.of("samples", (long) elapsed.length, "appendAndClockMedianNs", elapsed[511],
             "appendAndClockP95Ns", elapsed[972]);
+    }
+
+
+    // Exercise only the extra proxy and event recorder on a database-free stub,
+    // after measurements have finished. Alternate order to reduce drift.
+    static Map<String, Object> calibrateDiagnostic() throws java.sql.SQLException {
+        var sink = new java.util.concurrent.atomic.AtomicLong();
+        var control = (java.sql.Connection) Proxy.newProxyInstance(PushTiming.class.getClassLoader(),
+            new Class<?>[]{java.sql.Connection.class}, (delegate, method, args) -> {
+                if (!method.getName().equals("commit")) throw new UnsupportedOperationException(method.getName());
+                sink.incrementAndGet();
+                return null;
+            });
+        var wrapped = ColdStageProbe.wrapConnection(control);
+        final int repetitions = 1024;
+        long[] direct = new long[repetitions];
+        long[] instrumented = new long[repetitions];
+        long[] difference = new long[repetitions];
+        var recorder = new PushTiming("cold");
+        ACTIVE.set(new RequestTrace(recorder, "push-01"));
+        try {
+            for (int index = 0; index < repetitions; index++) {
+                if (index % 2 == 0) {
+                    direct[index] = elapsedCommit(control);
+                    instrumented[index] = elapsedCommit(wrapped);
+                } else {
+                    instrumented[index] = elapsedCommit(wrapped);
+                    direct[index] = elapsedCommit(control);
+                }
+                difference[index] = instrumented[index] - direct[index];
+            }
+        } finally {
+            ACTIVE.remove();
+        }
+        if (sink.get() != repetitions * 2L || recorder.diagnosticEvents.size() != repetitions * 2) {
+            throw new IllegalStateException("incomplete diagnostic overhead microcheck");
+        }
+        return Map.of("scope", "post-workload inert JDBC commit delegation and event recorder, no database",
+            "samples", repetitions, "directNs", calibrationPercentiles(direct),
+            "wrappedNs", calibrationPercentiles(instrumented), "pairedDifferenceNs", calibrationPercentiles(difference));
+    }
+
+    private static long elapsedCommit(java.sql.Connection connection) throws java.sql.SQLException {
+        long start = System.nanoTime();
+        connection.commit();
+        return System.nanoTime() - start;
+    }
+
+    private static Map<String, Long> calibrationPercentiles(long[] values) {
+        Arrays.sort(values);
+        return Map.of("p50", values[511], "p95", values[972]);
     }
 
     private record RequestTrace(PushTiming timing, String id) {}

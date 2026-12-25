@@ -4,7 +4,7 @@ cd -- "$(dirname -- "$0")"
 root=$PWD
 [[ ${RUNNER_ENVIRONMENT:-} == github-hosted && ${GITHUB_ACTIONS:-} == true &&
    ${GITHUB_REPOSITORY:-} == elroykanye/maayo && ${GITHUB_RUN_ATTEMPT:-} == 1 &&
-   ${GITHUB_REF:-} == refs/heads/verification/spring-040-functional-matrix-audited ]]
+   ${GITHUB_REF:-} == refs/heads/verification/spring-040-cold-stage-probe ]]
 [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
 [[ ! -e receipts && ! -e state && ! -e consumer/build ]]
 mkdir receipts
@@ -101,6 +101,7 @@ if ! gradle_run env MAAYO_M3_MODE=github-hosted-functional MAAYO_M3_READINESS_PR
 result=consumer/build/test-results/test/TEST-readiness.BoundedWorkloadTest.xml
 if [[ -s "$result" ]]; then cp "$result" receipts/workload.junit.xml; else status=1; fi
 python3 -B reconcile.py receipts > receipts/independent-report.json 2> receipts/independent-errors.txt || status=1
+python3 -B inspect-diagnostic.py receipts > receipts/diagnostic-report.json 2> receipts/diagnostic-errors.txt || status=1
 cleanup
 trap - EXIT TERM
 exit "$status"
