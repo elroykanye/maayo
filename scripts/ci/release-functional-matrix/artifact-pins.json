@@ -1,0 +1,37 @@
+{
+  "source": "eb284b13b7a3ac393d2768c855aa42f7640a494f",
+  "fixture": "2f6b53218a5f026c3cec2ca86a15c77a39569a61",
+  "version": "0.4.0",
+  "reviewedRun": 51784099838,
+  "approvedForPublish": false,
+  "npm": {
+    "id": 17847996581,
+    "name": "maayo-npm-eb284b13b7a3ac393d2768c855aa42f7640a494f",
+    "archiveDigest": "sha256:6b4a366b56c6f6ab6f94107e81ad455de84038dbcdabc9b8aaed8f5fdb88f44a",
+    "files": {
+      "SOURCE_SHA": "f3b77e8808d13be195f6640315df8f94a3f47543ffe4193e41981753558e79c4",
+      "maayo-angular-0.4.0.tgz": "9525d1de987a0bb0062698ff1b1e4086eb20a5defa7c8fe6bd6fc43882655a75",
+      "maayo-client-0.4.0.tgz": "f5d33494472ef2dc90869b6fd955b6278e04143d813e5c0902eaed36f99d12cd",
+      "maayo-express-0.4.0.tgz": "fac332c5539273be13e830680339ca07f108f06a9761d1a03645406cc245c069",
+      "maayo-nest-0.4.0.tgz": "687fa44ff826b115603719c6cf34f8553fc9ea99263974f6f63660fd7ec31549",
+      "maayo-protocol-0.4.0.tgz": "76667245c0c4b6f677598bae5eb9852fff7c5059182323263e193a29a5ea916d",
+      "maayo-react-0.4.0.tgz": "9e81497e249f6ff3bb00debb40ee075ce720cd775796de162bbc2b61f3725f49"
+    }
+  },
+  "maven": {
+    "id": 17847689788,
+    "name": "maayo-maven-eb284b13b7a3ac393d2768c855aa42f7640a494f",
+    "archiveDigest": "sha256:0b7ec712738531bc01b5aa16462af955bab8a350ad786460e0680449ee9f42fa",
+    "files": {
+      "SOURCE_SHA": "f3b77e8808d13be195f6640315df8f94a3f47543ffe4193e41981753558e79c4",
+      "dev/maayo/maayo-spring/0.4.0/maayo-spring-0.4.0.jar": "d63c3968a7a54f99ede5341f0d1dde90cfc46e6b080ada2d86a4d653f45f32dd",
+      "dev/maayo/maayo-spring/0.4.0/maayo-spring-0.4.0.pom": "12e660c27a3ca59083e9d1b2f1da65547879b31ce3f706a9814af2a91b8c922e",
+      "dev/maayo/maayo-spring/0.4.0/maayo-spring-0.4.0.module": "9b42b00d7f1f892b39c0d8ee0d08a6bfae55ab2503b56887dbb2382ec326a402"
+    }
+  },
+  "qualification": {
+    "run": 51784451632,
+    "receipt": 17848645359,
+    "digest": "sha256:5dfc6250978f2c5a3d5e0c19324d28f96f4097ad0402295a1853a8f65d019188"
+  }
+}

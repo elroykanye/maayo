@@ -1,0 +1,33 @@
+{
+  "status": "proposed synthetic calibration and endurance screen",
+  "source": "eb284b13b7a3ac393d2768c855aa42f7640a494f",
+  "syntheticProfile": {
+    "producers": 2,
+    "maximumInFlightWrites": 2,
+    "millisecondsBetweenOffersPerProducer": 500,
+    "deliberateDuplicateEveryNthSteadyOffer": 4,
+    "reconnect": {"offlineMillis": 2000, "clients": 2, "queuedPerClient": 6, "retriesPerBatch": 1},
+    "rowsAre": "small deterministic JSON credits, one fixed channel and entity, empty at start of each run",
+    "profiles": {
+      "cold": {"steadySeconds": 6, "steadyOriginals": 24, "originals": 36, "duplicateAcks": 18, "pushes": 34, "pulls": 73, "replicaEffects": 72},
+      "warm": {"steadySeconds": 6, "steadyOriginals": 24, "originals": 36, "duplicateAcks": 18, "pushes": 34, "pulls": 73, "replicaEffects": 72},
+      "sustained": {"steadySeconds": 120, "steadyOriginals": 480, "originals": 492, "duplicateAcks": 132, "pushes": 604, "pulls": null, "replicaEffects": 984, "onlinePullIntervalMillis": 1000}
+    }
+  },
+  "inheritedLimits": {
+    "rawFullBodyPushP95Millis": 500,
+    "rawFullBodyPullP95Millis": 500,
+    "maxRequestMillis": 2000,
+    "maxSteadyStartDelayMillis": 500,
+    "maxReconnectDrainMillis": 2000,
+    "minPreflightIdlePercent": 60,
+    "preflightCompleteOneSecondSamples": 4,
+    "minFreeBytesDuringRun": 64424509440,
+    "minFreeBytesBeforeWork": 66571993088,
+    "minAvailableMemoryBytes": 4294967296,
+    "earlyStopTaskBytes": 1879048192,
+    "hardTaskBytes": 2147483648,
+    "databaseBytes": 134217728
+  },
+  "proposedTarget": {"minEffectiveCpu": 8, "minMemoryBudgetBytes": 32212254720, "runtime": "Java 17, Gradle 8.10.2, Spring Boot 3.4.5 and PostgreSQL 16.16"}
+}

@@ -1,0 +1,47 @@
+name: Exercise retained Spring 0.4.0 workload matrix
+
+on:
+  push:
+    branches: [verification/spring-040-functional-matrix]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  functional-matrix:
+    if: github.repository == 'elroykanye/maayo' && github.event.created && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Read package artifact metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api repos/elroykanye/maayo/actions/runs/51784099838/artifacts > "$RUNNER_TEMP/maayo-artifacts.json"
+      - uses: actions/download-artifact@v6
+        with:
+          github-token: ${{ github.token }}
+          repository: elroykanye/maayo
+          run-id: 51784099838
+          artifact-ids: '17847996581,17847689788'
+          path: ${{ runner.temp }}/maayo-inputs
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Reconcile steady, reconnect and short sustained synthetic traffic
+        env:
+          MAAYO_INPUT_DIR: ${{ runner.temp }}/maayo-inputs
+          MAAYO_ARTIFACT_METADATA: ${{ runner.temp }}/maayo-artifacts.json
+        run: bash scripts/ci/release-functional-matrix/ci-run.sh
+      - name: Retain the matrix receipts even on a timing miss
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: spring-040-functional-matrix-${{ github.sha }}
+          path: scripts/ci/release-functional-matrix/receipts/
+          if-no-files-found: ignore
