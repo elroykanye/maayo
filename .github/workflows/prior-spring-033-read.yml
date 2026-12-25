@@ -1,0 +1,104 @@
+name: Verify published Spring 0.3.3 inputs
+
+on:
+  push:
+    branches: [verification/spring-033-published-inputs]
+
+permissions:
+  packages: read
+
+jobs:
+  verify-prior:
+    if: github.repository == 'elroykanye/maayo' && github.ref == 'refs/heads/verification/spring-033-published-inputs' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Read the four pinned registry files and verify provenance
+        env:
+          PACKAGE_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          registry=https://maven.pkg.github.com/elroykanye/maayo/dev/maayo/maayo-spring/0.3.3
+          evidence="$RUNNER_TEMP/prior-spring-033"
+          mkdir "$evidence"
+          for file in maayo-spring-0.3.3.jar.sha256 maayo-spring-0.3.3.pom.sha256 maayo-spring-0.3.3.jar maayo-spring-0.3.3.pom; do
+            if ! status=$(curl --disable --silent --show-error --fail --location --max-redirs 3 \
+                --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 45 \
+                --max-filesize 16777216 --user "$GITHUB_ACTOR:$PACKAGE_TOKEN" \
+                --output "$evidence/$file" --write-out '%{http_code}' "$registry/$file"); then
+              printf 'BLOCKED: %s returned HTTP %s or a transport error.\n' "$file" "${status:-000}"
+              exit 1
+            fi
+            if [[ "$status" != 200 ]]; then
+              printf 'BLOCKED: %s returned HTTP %s.\n' "$file" "$status"
+              exit 1
+            fi
+          done
+          unset PACKAGE_TOKEN
+
+          python3 - "$evidence" <<'PY'
+          import hashlib
+          import os
+          import re
+          import sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          root = Path(sys.argv[1])
+          expected_group = 'dev.maayo'
+          expected_artifact = 'maayo-spring'
+          expected_version = '0.3.3'
+          verified = []
+          for suffix in ('jar', 'pom'):
+              name = f'{expected_artifact}-{expected_version}.{suffix}'
+              sidecar = root / f'{name}.sha256'
+              if not 64 <= sidecar.stat().st_size <= 66:
+                  raise SystemExit(f'BLOCKED: invalid SHA-256 sidecar size for {name}')
+              expected = sidecar.read_bytes().strip().lower()
+              if re.fullmatch(rb'[0-9a-f]{64}', expected) is None:
+                  raise SystemExit(f'BLOCKED: malformed SHA-256 sidecar for {name}')
+              with (root / name).open('rb') as stream:
+                  observed = hashlib.file_digest(stream, 'sha256').hexdigest()
+              if observed.encode('ascii') != expected:
+                  raise SystemExit(f'BLOCKED: SHA-256 mismatch for {name}')
+              verified.append(f'{observed}  {name}')
+
+          pom = (root / 'maayo-spring-0.3.3.pom').read_bytes()
+          if len(pom) > 1_048_576 or b'<!DOCTYPE' in pom:
+              raise SystemExit('BLOCKED: invalid Maven POM')
+          project = ET.fromstring(pom)
+          ns = '{http://maven.apache.org/POM/4.0.0}'
+          gav = tuple(project.findtext(ns + key) for key in ('groupId', 'artifactId', 'version'))
+          if project.tag != ns + 'project' or gav != (expected_group, expected_artifact, expected_version):
+              raise SystemExit('BLOCKED: Maven GAV mismatch')
+          with ZipFile(root / 'maayo-spring-0.3.3.jar') as jar:
+              controller = 'dev/maayo/spring/api/MutationController.class'
+              if jar.namelist().count(controller) != 1:
+                  raise SystemExit('BLOCKED: unexpected Spring JAR contents')
+              with jar.open(controller) as stream:
+                  if stream.read(4) != bytes.fromhex('cafebabe'):
+                      raise SystemExit('BLOCKED: invalid Spring class header')
+
+          receipt = '\n'.join([
+              'GitHub Packages public package 3045095, version ID 67651814',
+              'GAV: ' + ':'.join(gav),
+              'Workflow commit: ' + os.environ['GITHUB_SHA'],
+              'Workflow run: ' + os.environ['GITHUB_RUN_ID'],
+              'Both files match their published SHA-256 sidecars.',
+              *verified, '',
+          ])
+          (root / 'receipt.txt').write_text(receipt)
+          print(receipt, end='')
+          with Path(os.environ['GITHUB_STEP_SUMMARY']).open('a') as summary:
+              summary.write('```text\n' + receipt + '```\n')
+          PY
+      - name: Retain the verified public inputs and receipt
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: verified-public-maayo-spring-0.3.3
+          path: ${{ runner.temp }}/prior-spring-033/
+          if-no-files-found: error
+          retention-days: 14
