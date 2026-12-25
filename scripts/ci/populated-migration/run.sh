@@ -4,7 +4,7 @@ set -euo pipefail
 # This fixture is intentionally not a local launcher.
 [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted &&
    ${GITHUB_REPOSITORY:-} == elroykanye/maayo && ${GITHUB_RUN_ATTEMPT:-} == 1 &&
-   ${GITHUB_REF:-} == refs/heads/verification/spring-033-populated ]] || {
+   ${GITHUB_REF:-} == refs/heads/verification/spring-033-populated-replacement ]] || {
   printf 'BLOCKED: this one-attempt fixture requires its exact hosted verification branch.\n' >&2
   exit 1
 }

@@ -2,7 +2,7 @@ name: Qualify synthetic populated Spring migration
 
 on:
   push:
-    branches: [verification/spring-033-populated]
+    branches: [verification/spring-033-populated-replacement]
 
 permissions:
   actions: read

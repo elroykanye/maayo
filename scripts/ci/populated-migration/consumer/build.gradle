@@ -37,5 +37,5 @@ test {
     inputs.property('migrationPhase', phase)
     outputs.upToDateWhen { false }
     systemProperty 'expected.jar', file(new File(inputRepository,
-        "dev/maayo/maayo-spring/$version/maayo-spring-$version.jar")).absolutePath
+        "dev/maayo/maayo-spring/${version}/maayo-spring-${version}.jar")).absolutePath
 }
