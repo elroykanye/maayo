@@ -11,8 +11,10 @@ import { connectChromium } from './chromium-devtools.mjs';
 const [upstream, output] = process.argv.slice(2);
 const packedAssets = process.env.MAAYO_BROWSER_PACKED_ASSETS;
 const rollback = process.env.MAAYO_BROWSER_ROLLBACK === '1';
+const abortUpgrade = process.env.MAAYO_BROWSER_ABORT_UPGRADE === '1';
+assert.ok(!(rollback && abortUpgrade), 'Choose rollback or startup fallback');
 const sourceEdition = rollback ? 'new' : 'old';
-const targetEdition = rollback ? 'old' : 'new';
+const targetEdition = rollback || abortUpgrade ? 'old' : 'new';
 const upstreamUrl = new URL(upstream);
 assert.equal(upstreamUrl.hostname, '127.0.0.1');
 const pushes = [];
@@ -129,10 +131,9 @@ try {
     const { errorText } = await call('Page.navigate', { url: origin + path });
     assert.equal(errorText, undefined);
   };
-  const expectUi = async () => assert.deepEqual(
-    await evaluate("Array.from(document.querySelectorAll('#notes li'), item => item.textContent).sort()"),
-    ['Offline-alpha', 'Offline-beta'],
-  );
+  const visibleNotes = () =>
+    evaluate("Array.from(document.querySelectorAll('#notes li'), item => item.textContent).sort()");
+  const expectUi = async () => assert.deepEqual(await visibleNotes(), ['Offline-alpha', 'Offline-beta']);
 
   await call('Page.enable');
   await call('Network.enable');
@@ -172,7 +173,7 @@ try {
   console.log(`${product}: queued two unique edits offline in the ${rollback ? 'packed candidate' : 'published client'}`);
 
   let fallback;
-  if (process.env.MAAYO_BROWSER_ABORT_UPGRADE === '1') {
+  if (abortUpgrade) {
     await navigate('/new/?fixture-refuse-upgrade=1');
     await waitFor("location.pathname === '/old/' && location.search === '?upgrade=paused' && window.fixture && !navigator.onLine",
       'Cached previous edition did not restore the outbox UI after candidate startup failed');
@@ -184,13 +185,18 @@ try {
     assert.equal(pushes.length, 0);
     assert.equal(pulls.length, 0);
     await expectUi();
-    fallback = { message, restored };
+    fallback = {
+      message, before, restored, visible: await visibleNotes(),
+      beforeReconnect: { pushes: pushes.length, pulls: pulls.length },
+    };
     console.log('After a failed candidate boot, Chrome returned to the cached previous shell and showed both queued edits offline.');
   }
 
-  await navigate(`/${targetEdition}/`);
-  await waitFor(`location.pathname === '/${targetEdition}/' && window.fixture && !navigator.onLine`,
-    'Target edition did not load offline');
+  if (!abortUpgrade) {
+    await navigate(`/${targetEdition}/`);
+    await waitFor(`location.pathname === '/${targetEdition}/' && window.fixture && !navigator.onLine`,
+      'Target edition did not load offline');
+  }
   const switched = await evaluate('window.fixture.state()');
   assert.equal(switched.edition, targetEdition);
   assert.equal(switched.online, false);
@@ -200,11 +206,11 @@ try {
   assert.equal(pushes.length, 0);
   assert.equal(pulls.length, 0);
   await expectUi();
-  console.log(`${rollback ? 'Published client' : 'Candidate'} showed both pending edits from the same IndexedDB while still offline`);
+  console.log(`${targetEdition === 'old' ? 'Published client' : 'Candidate'} showed both pending edits from the same IndexedDB while still offline`);
 
   await network(false);
-  if (rollback) {
-    await waitFor('navigator.onLine', 'Rolled-back edition did not reconnect');
+  if (targetEdition === 'old') {
+    await waitFor('navigator.onLine', 'Published client did not reconnect');
     assert.equal(await evaluate('window.fixture.sync()'), 'idle');
   }
   await waitFor("navigator.onLine && document.querySelector('#connection').textContent === 'Online' && document.querySelector('#pending').textContent === '0'",
@@ -235,7 +241,12 @@ try {
   assert.equal(Object.keys(mutations).length, 2);
   assert.equal(await evaluate('window.fixture.sync()'), 'idle');
   assert.equal(pushes.length, 1);
-  assert.equal((await evaluate('window.fixture.state()')).pending.length, 0);
+  const afterSecondSync = await evaluate('window.fixture.state()');
+  assert.equal(afterSecondSync.pending.length, 0);
+  if (fallback) {
+    assert.equal(afterSecondSync.edition, 'old');
+    fallback.afterSecondSync = { edition: afterSecondSync.edition, pending: afterSecondSync.pending.length };
+  }
   await expectUi();
   await writeFile(output, JSON.stringify({ browser: product, sourceEdition, targetEdition, pushes: pushes.length, pulls: pulls.length, mutations, fallback }, null, 2));
   console.log('Both entries materialized with their server receipts. A second sync sent no mutations.');

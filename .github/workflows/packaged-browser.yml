@@ -40,8 +40,8 @@ jobs:
         with:
           github-token: ${{ github.token }}
           repository: elroykanye/maayo
-          run-id: 51771958689
-          artifact-ids: '17842852904,17843800254'
+          run-id: 51784099838
+          artifact-ids: '17847996581,17847689788'
           path: ${{ runner.temp }}/maayo-inputs
       - uses: actions/setup-node@v4
         with:
@@ -50,7 +50,7 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
-      - name: Verify inputs and exercise both browser directions
+      - name: Verify exact package inputs and run browser qualification
         env:
           INPUT_DIR: ${{ runner.temp }}/maayo-inputs
           EVIDENCE_DIR: ${{ runner.temp }}/maayo-receipts

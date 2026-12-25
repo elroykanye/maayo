@@ -2,7 +2,7 @@
 set -euo pipefail
 
 fixture="$(cd -- "$(dirname -- "$0")" && pwd)"
-source_sha=751e0d9776ad8bb85f5e6c21d4f4fefc2d2524b8
+source_sha=eb284b13b7a3ac393d2768c855aa42f7640a494f
 npm="$INPUT_DIR/maayo-npm-$source_sha"
 export MAAYO_MAVEN_ROOT="$INPUT_DIR/maayo-maven-$source_sha"
 mkdir -p "$EVIDENCE_DIR"
@@ -49,21 +49,29 @@ tar -xOf "$scratch/dexie-4.4.3.tgz" package/dist/dexie.mjs > assets/new/dexie.js
 
 export SPRING_DATASOURCE_USERNAME=postgres SPRING_DATASOURCE_PASSWORD=fixture
 status=0
-for direction in upgrade rollback; do
-    database="browser_$direction"
-    docker exec "$POSTGRES_CONTAINER" createdb -U postgres "$database"
+for scenario in upgrade rollback fallback replay cursor-floor lost-receipt; do
+    export MAAYO_BROWSER_ROLLBACK=0 MAAYO_BROWSER_ABORT_UPGRADE=0
+    locale=()
+    case "$scenario" in
+        upgrade) test_class=BrowserUpgradeTest ;;
+        rollback) test_class=BrowserUpgradeTest; MAAYO_BROWSER_ROLLBACK=1 ;;
+        fallback) test_class=BrowserUpgradeTest; MAAYO_BROWSER_ABORT_UPGRADE=1 ;;
+        replay) test_class=BrowserReplayTest; locale=(--template=template0 --locale=C) ;;
+        cursor-floor) test_class=BrowserCursorFloorTest ;;
+        lost-receipt) test_class=BrowserLostReceiptTest ;;
+    esac
+    database="browser_${scenario//-/_}"
+    docker exec "$POSTGRES_CONTAINER" createdb -U postgres "${locale[@]}" "$database"
     export SPRING_DATASOURCE_URL="jdbc:postgresql://127.0.0.1:$POSTGRES_PORT/$database"
-    export MAAYO_BROWSER_EVIDENCE_DIR="$EVIDENCE_DIR/$direction"
+    export MAAYO_BROWSER_EVIDENCE_DIR="$EVIDENCE_DIR/$scenario"
+    export MAAYO_RECOVERY_EVIDENCE="$EVIDENCE_DIR/$scenario"
     mkdir "$MAAYO_BROWSER_EVIDENCE_DIR"
-    MAAYO_BROWSER_ROLLBACK=0
-    if [[ "$direction" = rollback ]]; then MAAYO_BROWSER_ROLLBACK=1; fi
-    export MAAYO_BROWSER_ROLLBACK
-    rm -f consumer/build/test-results/test/TEST-readiness.BrowserUpgradeTest.xml
-    if ! timeout 240 ../../../packages/spring/gradlew --no-daemon -p consumer test \
-        --tests readiness.BrowserUpgradeTest 2>&1 | tee "$MAAYO_BROWSER_EVIDENCE_DIR/gradle.log"; then
+    xml="consumer/build/test-results/test/TEST-readiness.$test_class.xml"
+    rm -f "$xml"
+    if ! timeout 210 ../../../packages/spring/gradlew --no-daemon -p consumer test \
+        --tests "readiness.$test_class" 2>&1 | tee "$MAAYO_BROWSER_EVIDENCE_DIR/gradle.log"; then
         status=1
     fi
-    xml=consumer/build/test-results/test/TEST-readiness.BrowserUpgradeTest.xml
     if [[ -s "$xml" ]]; then
         cp "$xml" "$MAAYO_BROWSER_EVIDENCE_DIR/junit.xml"
     else
