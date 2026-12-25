@@ -121,18 +121,27 @@ class PostgresReadinessIntegrationTest {
                     val first = workers.submit<BatchMutationsResponse> { push(raced) }
                     val second = workers.submit<BatchMutationsResponse> { push(raced) }
                     val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(8)
-                    var waiters = 0
-                    while (System.nanoTime() < deadline && waiters < 2) {
-                        waiters = checkNotNull(jdbc.queryForObject("""
-                            SELECT count(DISTINCT pid) FROM pg_locks
-                            WHERE locktype = 'advisory' AND classid = 0 AND objid = 21018
-                              AND objsubid = 1 AND NOT granted AND database = (
-                                  SELECT oid FROM pg_database WHERE datname = current_database()
-                              )
-                        """.trimIndent(), Int::class.javaObjectType))
-                        if (waiters < 2) Thread.sleep(25)
+                    var secondWaitingForFirst = false
+                    while (System.nanoTime() < deadline && !secondWaitingForFirst) {
+                        // The first append holds the replay clock while waiting at the trigger.
+                        // The competing append must wait for that transaction, not reach the trigger too.
+                        secondWaitingForFirst = checkNotNull(jdbc.queryForObject("""
+                            WITH first_append AS (
+                                SELECT DISTINCT pid FROM pg_locks
+                                WHERE locktype = 'advisory' AND classid = 0 AND objid = 21018
+                                  AND objsubid = 1 AND NOT granted AND database = (
+                                      SELECT oid FROM pg_database WHERE datname = current_database()
+                                  )
+                            )
+                            SELECT (SELECT count(*) FROM first_append) = 1 AND EXISTS (
+                                SELECT 1 FROM pg_stat_activity AS waiting
+                                JOIN first_append ON first_append.pid = ANY(pg_blocking_pids(waiting.pid))
+                                WHERE waiting.datname = current_database() AND waiting.wait_event_type = 'Lock'
+                            )
+                        """.trimIndent(), Boolean::class.javaObjectType))
+                        if (!secondWaitingForFirst) Thread.sleep(25)
                     }
-                    assertEquals(2, waiters, "both independent PostgreSQL connections must reach the insert")
+                    assertTrue(secondWaitingForFirst, "the competing append must wait behind the blocked writer")
                     gate.advisory("SELECT pg_advisory_unlock(21018)")
                     val winner = first.get(10, TimeUnit.SECONDS).accepted.single()
                     assertEquals(raced.id, winner.id)
