@@ -1,0 +1,66 @@
+name: Packaged browser qualification
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/packaged-browser.yml'
+      - 'scripts/ci/packaged-browser/**'
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  qualify:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: fixture
+        ports:
+          - 5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Verify fixture checkout
+        env:
+          FIXTURE_SHA: ${{ github.event.pull_request.head.sha }}
+        run: test "$(git rev-parse HEAD)" = "$FIXTURE_SHA"
+      - uses: actions/download-artifact@v6
+        with:
+          github-token: ${{ github.token }}
+          repository: elroykanye/maayo
+          run-id: 51771958689
+          artifact-ids: '17842852904,17843800254'
+          path: ${{ runner.temp }}/maayo-inputs
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Verify inputs and exercise both browser directions
+        env:
+          INPUT_DIR: ${{ runner.temp }}/maayo-inputs
+          EVIDENCE_DIR: ${{ runner.temp }}/maayo-receipts
+          POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+          POSTGRES_PORT: ${{ job.services.postgres.ports[5432] }}
+          MAAYO_CHROME_NO_SANDBOX: '1'
+        run: bash scripts/ci/packaged-browser/run.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: packaged-browser-receipts-${{ github.event.pull_request.head.sha }}
+          path: ${{ runner.temp }}/maayo-receipts
+          if-no-files-found: ignore
