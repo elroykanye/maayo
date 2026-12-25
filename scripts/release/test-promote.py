@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from promote import ARTIFACT, PACKAGES, require_publish_approval, sha256, verify_archive_metadata, verify_inputs
+from promote import ARTIFACT, PACKAGES, require_publish_approval, sha256, verify_archive_metadata, verify_inputs, verify_qualification
 
 
 class ReleaseGateTest(unittest.TestCase):
@@ -58,13 +58,11 @@ class ReleaseGateTest(unittest.TestCase):
              "workflow_run": {"id": self.manifest["reviewedRun"], "head_sha": self.source}}
             for a in (self.manifest["npm"], self.manifest["maven"])
         ]}
-        self.metadata_path = self.root / "metadata.json"
 
     def test_exact_set_passes(self):
         npm, maven = verify_inputs(self.manifest, self.inputs)
         self.assertEqual((len(npm), len(maven)), (6, 3))
-        self.metadata_path.write_text(json.dumps(self.archive_metadata))
-        verify_archive_metadata(self.manifest, self.metadata_path)
+        verify_archive_metadata(self.manifest, self.archive_metadata)
 
     def test_tampered_and_missing_files_fail(self):
         npm_file = next(self.npm.glob("*.tgz"))
@@ -82,9 +80,23 @@ class ReleaseGateTest(unittest.TestCase):
             with self.subTest(field=field, value=value):
                 metadata = copy.deepcopy(self.archive_metadata)
                 metadata["artifacts"][0][field] = value
-                self.metadata_path.write_text(json.dumps(metadata))
                 with self.assertRaises(ValueError):
-                    verify_archive_metadata(self.manifest, self.metadata_path)
+                    verify_archive_metadata(self.manifest, metadata)
+
+    def test_qualification_must_match_successful_head_and_receipt(self):
+        fixture = "c" * 40
+        digest = "sha256:" + "d" * 64
+        self.manifest.update(fixture=fixture, qualification={"run": 14, "receipt": 15, "digest": digest})
+        run = {"id": 14, "head_sha": fixture, "conclusion": "success", "status": "completed",
+               "path": ".github/workflows/packaged-browser.yml"}
+        receipt = {"id": 15, "name": f"packaged-browser-receipts-{fixture}", "digest": digest,
+                   "expired": False, "workflow_run": {"id": 14, "head_sha": fixture}}
+        artifacts = {"artifacts": [receipt]}
+        verify_qualification(self.manifest, run, artifacts)
+        with self.assertRaisesRegex(ValueError, "did not succeed"):
+            verify_qualification(self.manifest, {**run, "conclusion": "failure"}, artifacts)
+        with self.assertRaisesRegex(ValueError, "receipt mismatch"):
+            verify_qualification(self.manifest, run, {"artifacts": [{**receipt, "digest": "bad"}]})
 
     def test_publication_requires_explicit_approval(self):
         with patch.dict("os.environ", {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/tags/v0.4.0"}):

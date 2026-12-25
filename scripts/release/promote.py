@@ -49,6 +49,10 @@ def read_manifest(path):
         bundle = manifest[kind]
         require(bundle["name"] == f"maayo-{kind}-{manifest['source']}", "Unexpected bundle name")
         require(re.fullmatch(r"sha256:[0-9a-f]{64}", bundle["archiveDigest"]), "Invalid archive digest")
+    qualification = manifest["qualification"]
+    require(all(type(qualification[k]) is int and qualification[k] > 0 for k in ("run", "receipt")),
+            "Invalid qualification IDs")
+    require(re.fullmatch(r"sha256:[0-9a-f]{64}", qualification["digest"]), "Invalid qualification digest")
     return manifest
 
 
@@ -56,6 +60,14 @@ def verify_checkout(manifest):
     source, fixture = manifest["source"], manifest["fixture"]
     git("merge-base", "--is-ancestor", source, fixture)
     git("merge-base", "--is-ancestor", fixture, "HEAD")
+    fixture_checksums = git("show", f"{fixture}:scripts/ci/packaged-browser/candidate.SHA256SUMS").decode()
+    expected = {
+        f"{manifest[kind]['name']}/{filename}": digest
+        for kind in ("npm", "maven") for filename, digest in manifest[kind]["files"].items()
+    }
+    checksums = [line.split(maxsplit=1) for line in fixture_checksums.splitlines()]
+    require(len(checksums) == len(expected) and {name: digest for digest, name in checksums} == expected,
+            "Qualification fixture used different artifact bytes")
     allowed = {
         ".github/workflows/packaged-browser.yml",
         ".github/workflows/publish.yml",
@@ -78,8 +90,34 @@ def verify_checkout(manifest):
     require(original == current, "Root package metadata changed beyond the pack test command")
 
 
-def verify_archive_metadata(manifest, path):
-    metadata = json.loads(path.read_text())
+def github_metadata(manifest):
+    runs = f"repos/{REPO}/actions/runs"
+    qualification = manifest["qualification"]["run"]
+
+    def get(path):
+        return json.loads(run("gh", "api", path, stdout=subprocess.PIPE).stdout)
+
+    return {
+        "packages": get(f"{runs}/{manifest['reviewedRun']}/artifacts"),
+        "qualificationRun": get(f"{runs}/{qualification}"),
+        "qualificationArtifacts": get(f"{runs}/{qualification}/artifacts"),
+    }
+
+
+def verify_qualification(manifest, run_record, artifacts):
+    pin = manifest["qualification"]
+    fixture = manifest["fixture"]
+    require(run_record["id"] == pin["run"] and run_record["head_sha"] == fixture
+            and run_record["conclusion"] == "success" and run_record["status"] == "completed"
+            and run_record["path"] == ".github/workflows/packaged-browser.yml",
+            "Recorded browser qualification did not succeed at the pinned fixture")
+    receipt, = [a for a in artifacts["artifacts"] if a["id"] == pin["receipt"]]
+    require(receipt["name"] == f"packaged-browser-receipts-{fixture}" and receipt["digest"] == pin["digest"]
+            and receipt["expired"] is False and receipt["workflow_run"]["id"] == pin["run"]
+            and receipt["workflow_run"]["head_sha"] == fixture, "Browser qualification receipt mismatch")
+
+
+def verify_archive_metadata(manifest, metadata):
     for kind in ("npm", "maven"):
         bundle = manifest[kind]
         matches = [a for a in metadata["artifacts"] if a["id"] == bundle["id"]]
@@ -175,7 +213,7 @@ def require_publish_approval(manifest):
 
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("action", choices=("parameters", "verify", "verify-local-maven", "publish"))
+    cli.add_argument("action", choices=("parameters", "metadata", "verify", "verify-local-maven", "publish"))
     cli.add_argument("--artifacts", type=Path)
     cli.add_argument("--archive-metadata", type=Path)
     cli.add_argument("--local-maven", type=Path)
@@ -187,9 +225,14 @@ def main():
         print(f"ids={manifest['npm']['id']},{manifest['maven']['id']}")
         print(f"approved={str(manifest['approvedForPublish']).lower()}")
         return
+    if args.action == "metadata":
+        print(json.dumps(github_metadata(manifest)))
+        return
     if args.action == "publish":
         require_publish_approval(manifest)
-    verify_archive_metadata(manifest, args.archive_metadata)
+    metadata = json.loads(args.archive_metadata.read_text())
+    verify_archive_metadata(manifest, metadata["packages"])
+    verify_qualification(manifest, metadata["qualificationRun"], metadata["qualificationArtifacts"])
     npm, spring = verify_inputs(manifest, args.artifacts.resolve())
     if args.action == "verify-local-maven":
         verify_local_maven(spring, args.local_maven.resolve(), manifest["version"])

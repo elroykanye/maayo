@@ -2,7 +2,8 @@
 
 The manifest binds the reviewed version to the package source, the browser fixture
 head, the exact GitHub Actions run and bundle IDs, and the archive and file
-SHA-256 values. Commit and independently review any manifest update. The current
+SHA-256 values. It also pins the successful browser qualification run and receipt
+bundle and checks that the fixture checksum list matches the release manifest. Commit and independently review any manifest update. The current
 0.4.0 manifest holds publication.
 
 The Publish workflow validates pull requests and manual branch runs. Its verification

@@ -40,8 +40,7 @@ jobs:
       - name: Read immutable bundle metadata
         env:
           GH_TOKEN: ${{ github.token }}
-          REVIEWED_RUN: ${{ steps.manifest.outputs.run }}
-        run: gh api "repos/elroykanye/maayo/actions/runs/$REVIEWED_RUN/artifacts" > "$RUNNER_TEMP/maayo-bundles.json"
+        run: python3 scripts/release/promote.py metadata > "$RUNNER_TEMP/maayo-bundles.json"
       - uses: actions/download-artifact@v6
         with:
           github-token: ${{ github.token }}
@@ -79,8 +78,7 @@ jobs:
       - name: Read immutable bundle metadata
         env:
           GH_TOKEN: ${{ github.token }}
-          REVIEWED_RUN: ${{ needs.verify.outputs.run }}
-        run: gh api "repos/elroykanye/maayo/actions/runs/$REVIEWED_RUN/artifacts" > "$RUNNER_TEMP/maayo-bundles.json"
+        run: python3 scripts/release/promote.py metadata > "$RUNNER_TEMP/maayo-bundles.json"
       - uses: actions/download-artifact@v6
         with:
           github-token: ${{ github.token }}
