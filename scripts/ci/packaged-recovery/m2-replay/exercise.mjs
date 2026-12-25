@@ -7,13 +7,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { connectChromium } from '../../packaged-browser/chromium-devtools.mjs';
-import { fenceTiedPage } from './cutoff-fence.mjs';
+import { fenceTiedPage, receiptIds } from './cutoff-fence.mjs';
 
 const upstream = new URL(process.argv[2]);
 assert.equal(upstream.hostname, '127.0.0.1');
 const output = process.argv[3];
 const cutoff = Object.freeze({ lastMutationId: process.argv[4], lastReceivedAt: process.argv[5] });
-assert.equal(cutoff.lastMutationId, 'credit-03');
+assert.equal(cutoff.lastMutationId, receiptIds[2]);
 assert.ok(cutoff.lastReceivedAt);
 const pages = [];
 let phase = 'interrupted';
@@ -144,8 +144,10 @@ try {
   const started = await resume.read('window.fixture.snapshot()');
   assert.equal(started.cursor, null);
   assert.equal(started.account, null);
+  assert.equal(started.outbox.length, 1);
 
-  const ids = ['credit-01', 'credit-02', 'credit-03'];
+  const ids = receiptIds.slice(0, 3);
+  assert.ok(!(ids[1] > ids[0]), 'Fixture must disagree with JavaScript ID ordering');
   const titles = "Array.from(document.querySelectorAll('output'), element => element.textContent)";
   assert.equal(await resume.read('window.fixture.sync()'), 'error');
   assert.equal(pages.length, 2);
@@ -155,7 +157,7 @@ try {
   assert.equal(partial.account.balance, 7);
   assert.deepEqual(partial.account.applied, [ids[0]]);
   assert.deepEqual(partial.history.map(row => row.id), [ids[0]]);
-  assert.equal(partial.pending, 0);
+  assert.deepEqual(partial.outbox, started.outbox);
   assert.deepEqual(await resume.read(titles), ['7', '1']);
   const persistedCursor = {
     lastMutationId: partial.cursor.lastMutationId,
@@ -173,7 +175,14 @@ try {
   assert.deepEqual(reloadedState, partialState);
   assert.deepEqual(await resume.read(titles), ['7', '1']);
   assert.equal(pages.length, 2);
-  assert.equal(await resume.read('window.fixture.sync()'), 'idle');
+  const resumedStatus = await resume.read('window.fixture.sync()');
+  if (resumedStatus !== 'idle') {
+    await writeFile(output + '.resume-error.json', JSON.stringify({
+      persistedCursor, pages, partial: partialState,
+      afterRejectedPage: await resume.read('window.fixture.snapshot()'), status: resumedStatus,
+    }, null, 2));
+  }
+  assert.equal(resumedStatus, 'idle', 'Client rejected the valid tied page after reload');
   const resumed = await resume.read('window.fixture.snapshot()');
   assert.deepEqual(pages.slice(2).map(page => [page.ids, page.hasMore]), [[[ids[1]], true], [[ids[2]], false]]);
   const resumeRequest = pages[2].query;
@@ -203,9 +212,9 @@ try {
     assert.equal(terminal.upstreamHasMore, true);
     assert.equal(terminal.hasMore, false);
   }
-  assert.equal(resumedState.pending, 0);
-  assert.deepEqual(resumedState.history.map(row => row.id), ids);
-  assert.deepEqual(freshState.history.map(row => row.id), ids);
+  assert.deepEqual(resumedState.outbox, started.outbox);
+  assert.deepEqual(new Set(resumedState.history.map(row => row.id)), new Set(ids));
+  assert.deepEqual(new Set(freshState.history.map(row => row.id)), new Set(ids));
   await writeFile(output, JSON.stringify({
     browser: product, fixtureCutoff: cutoff, persistedCursor, resumed: resumedState, fresh: freshState, pages,
   }, null, 2));

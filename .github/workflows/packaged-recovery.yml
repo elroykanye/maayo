@@ -1,4 +1,4 @@
-name: Packaged recovery qualification
+name: Tied cursor browser regression
 
 on:
   pull_request:
@@ -50,7 +50,15 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
-      - name: Verify retained packages and run the three recovery cases
+      - uses: pnpm/action-setup@v4
+        with:
+          version: latest
+      - name: Build the exact corrected client and protocol
+        run: |
+          git diff --exit-code eb284b13b7a3ac393d2768c855aa42f7640a494f HEAD -- packages pnpm-lock.yaml pnpm-workspace.yaml nx.json tsup.config.ts tsconfig.base.json
+          pnpm install --frozen-lockfile
+          pnpm build:client
+      - name: Compare retained and corrected clients against actual PostgreSQL replay
         env:
           INPUT_DIR: ${{ runner.temp }}/maayo-inputs
           EVIDENCE_DIR: ${{ runner.temp }}/maayo-recovery
@@ -61,6 +69,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: packaged-recovery-${{ github.event.pull_request.head.sha }}
+          name: cursor-order-regression-${{ github.event.pull_request.head.sha }}
           path: ${{ runner.temp }}/maayo-recovery
           if-no-files-found: ignore

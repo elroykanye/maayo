@@ -48,7 +48,14 @@ export type ApplyMutationHook = (
   defaultApply: () => Promise<ApplyOutcome>,
 ) => Promise<ApplyOutcome>;
 
+export interface ReplayContinuation {
+  instant?: string;
+  visitedIds: Set<string>;
+}
+
 export interface PullOptions {
+  /** @internal Cursor cycle detection within one paginated channel pull. */
+  continuation?: ReplayContinuation;
   /** @internal */
   checkpointMetaTable?: string;
   /** @internal */
@@ -104,7 +111,7 @@ export async function pull(
     if (!resp.ok) throw new SyncHttpError('pull', resp.status, resp.statusText);
     return resp.json() as Promise<ChangesResponse>;
   }, opts.requestTimeoutMs);
-  if (data.hasMore && !advancesCursor(cursor, data.cursor)) {
+  if (data.hasMore && !advancesCursor(cursor, data.cursor, opts.continuation)) {
     throw new Error('Replay continuation cursor did not advance');
   }
 
@@ -125,7 +132,11 @@ export async function pull(
   };
 }
 
-function advancesCursor(previous: Cursor | undefined, next: Cursor | undefined): boolean {
+function advancesCursor(
+  previous: Cursor | undefined,
+  next: Cursor | undefined,
+  continuation?: ReplayContinuation,
+): boolean {
   const mutationId = next?.lastMutationId;
   const receivedAt = next?.lastReceivedAt;
   const nextTime = typeof receivedAt === 'string' ? parseInstant(receivedAt) : undefined;
@@ -139,7 +150,19 @@ function advancesCursor(previous: Cursor | undefined, next: Cursor | undefined):
 
   const timeOrder = nextTime.milliseconds - previousMilliseconds
     || nextTime.subMillisecondNanoseconds - (previousTime?.subMillisecondNanoseconds ?? 0);
-  return timeOrder > 0 || (timeOrder === 0 && mutationId > previous.lastMutationId);
+  if (timeOrder !== 0) return timeOrder > 0;
+  if (mutationId === previous.lastMutationId) return false;
+  // The server owns the ordering of IDs with the same receipt timestamp.
+  if (continuation) {
+    const instant = `${nextTime.milliseconds}:${nextTime.subMillisecondNanoseconds}`;
+    if (continuation.instant !== instant) {
+      continuation.instant = instant;
+      continuation.visitedIds.clear();
+    }
+    continuation.visitedIds.add(previous.lastMutationId);
+    if (continuation.visitedIds.has(mutationId)) return false;
+  }
+  return true;
 }
 
 function isCheckpointRequiredBody(value: unknown): value is { code: 'CHECKPOINT_REQUIRED'; channel: string } {

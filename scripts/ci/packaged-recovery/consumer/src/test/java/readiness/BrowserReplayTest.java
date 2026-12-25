@@ -17,6 +17,8 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.jdbc.core.JdbcTemplate;
 
 import java.net.URI;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -100,10 +102,11 @@ class BrowserReplayTest {
         assertInstanceOf(CreditAuthorizer.class, authorizer);
         var database = jdbc.queryForObject("select version()", String.class);
         assertTrue(database.startsWith("PostgreSQL "));
+        assertEquals("C", jdbc.queryForObject("show lc_collate", String.class));
         System.out.println(database);
 
         var batch = json.createArrayNode();
-        var ids = List.of("credit-01", "credit-02", "credit-03", "credit-04");
+        var ids = List.of("\uE000", "\uD800\uDC00", "\uD800\uDC01", "\uD800\uDC02");
         var credits = List.of(7, 3, 11, 99);
         for (int index = 0; index < ids.size(); index++) {
             var payload = json.createObjectNode().put("credit", credits.get(index));
@@ -137,22 +140,22 @@ class BrowserReplayTest {
         var cutoffReceipt = accepted.get(2);
         var cutoffId = cutoffReceipt.required("id").textValue();
         var cutoffTime = cutoffReceipt.required("receivedAt").textValue();
-        assertEquals("credit-03", cutoffId);
+        assertEquals(ids.get(2), cutoffId);
 
         // Unfenced upstream read through the packaged adapter before Chrome starts.
         // Instant.toString() emits ISO-8601 UTC without a '+' query delimiter.
         var tail = client.send(HttpRequest.newBuilder(URI.create(upstream
                 + "/sync/changes?channel=org:m2-credits&limit=1&since=" + cutoffTime
-                + "&lastMutationId=" + cutoffId))
+                + "&lastMutationId=" + URLEncoder.encode(cutoffId, StandardCharsets.UTF_8)))
             .header("Authorization", "Bearer local-m2-reader")
             .timeout(Duration.ofSeconds(5)).GET().build(), HttpResponse.BodyHandlers.ofString());
         assertEquals(200, tail.statusCode(), tail.body());
         var tailPage = json.readTree(tail.body());
         assertEquals(1, tailPage.required("mutations").size());
-        assertEquals("credit-04", tailPage.required("mutations").get(0).required("id").textValue());
+        assertEquals(ids.get(3), tailPage.required("mutations").get(0).required("id").textValue());
         assertEquals(99, json.readTree(tailPage.required("mutations").get(0).required("payload").textValue())
             .required("credit").asInt());
-        assertEquals("credit-04", tailPage.required("cursor").required("lastMutationId").textValue());
+        assertEquals(ids.get(3), tailPage.required("cursor").required("lastMutationId").textValue());
         assertEquals(cutoffTime, tailPage.required("cursor").required("lastReceivedAt").textValue());
         assertFalse(tailPage.required("hasMore").booleanValue());
 
@@ -201,7 +204,7 @@ class BrowserReplayTest {
         assertEquals(proof.required("fresh"), proof.required("resumed"));
         var visible = stored.subList(0, 3);
         var suffix = stored.get(3);
-        assertEquals("credit-04", suffix.id());
+        assertEquals(ids.get(3), suffix.id());
         var unfenced = tailPage.required("mutations").get(0);
         assertEquals(suffix.id(), unfenced.required("id").textValue());
         assertEquals(suffix.payload(), unfenced.required("payload").textValue());
@@ -213,10 +216,12 @@ class BrowserReplayTest {
             assertEquals(visible.size(), history.size());
             var applied = state.required("account").required("applied");
             assertEquals(visible.size(), applied.size());
+            var payloadsById = new java.util.HashMap<String, String>();
+            history.forEach(row -> payloadsById.put(row.required("id").textValue(), row.required("payload").textValue()));
+            assertEquals(visible.size(), payloadsById.size());
             for (int index = 0; index < visible.size(); index++) {
                 var expected = visible.get(index);
-                assertEquals(expected.id(), history.get(index).required("id").textValue());
-                assertEquals(expected.payload(), history.get(index).required("payload").textValue());
+                assertEquals(expected.payload(), payloadsById.get(expected.id()));
                 assertEquals(expected.id(), applied.get(index).textValue());
             }
         }

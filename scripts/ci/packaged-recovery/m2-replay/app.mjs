@@ -30,7 +30,7 @@ async function snapshot() {
     account: await engine.db.table('Account').get('fixture-account') ?? null,
     cursor: await engine.db._cursors.get(channel) ?? null,
     history: (await engine.db._history.toArray()).map(({ receivedAt, ...row }) => row),
-    pending: await engine.db._outbox.count(),
+    outbox: await engine.db._outbox.toArray(),
   };
 }
 
@@ -40,6 +40,15 @@ async function render() {
   document.querySelector('#applied').textContent = account?.applied.length ?? 0;
 }
 
+// Keep one deferred write outside the intentionally read-only replay traffic.
+const deferredId = 'fixture-deferred-credit';
+if (!await engine.db._outbox.get(deferredId)) {
+  await engine.db._outbox.add({
+    id: deferredId, channel, entityType: 'Account', entityId: 'deferred-account', op: 'CREATE',
+    payload: '{"credit":5}', authorIdentityId: 'fixture-writer', deviceId: 'fixture-device',
+    clientTs: '2026-12-18T10:00:00Z', nextAttemptAt: '2099-01-01T00:00:00Z', parentIds: [],
+  });
+}
 await render();
 window.fixture = {
   snapshot,

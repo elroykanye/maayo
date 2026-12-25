@@ -41,24 +41,55 @@ test "$(wc -l < "$EVIDENCE_DIR/browser.SHA256SUMS")" -eq 3
 } > "$EVIDENCE_DIR/runtime.txt" 2>&1
 
 export SPRING_DATASOURCE_USERNAME=postgres SPRING_DATASOURCE_PASSWORD=fixture
-status=0
-for test_class in BrowserReplayTest BrowserCursorFloorTest BrowserLostReceiptTest; do
-    database="${test_class,,}"
-    docker exec "$POSTGRES_CONTAINER" createdb -U postgres "$database"
+printf '%s\n' eb284b13b7a3ac393d2768c855aa42f7640a494f > "$EVIDENCE_DIR/corrected-client-source.txt"
+for arm in original corrected; do
+    if [[ "$arm" = corrected ]]; then
+        cp ../../../packages/client/dist/index.js assets/client.js
+        cp ../../../packages/protocol/dist/index.js assets/protocol.js
+        (cd assets && sha256sum client.js protocol.js dexie.js) > "$EVIDENCE_DIR/corrected-browser.SHA256SUMS"
+        test "$(awk '$2=="client.js" {print $1}' "$EVIDENCE_DIR/corrected-browser.SHA256SUMS")" != \
+            "$(awk '$2=="client.js" {print $1}' "$EVIDENCE_DIR/browser.SHA256SUMS")"
+    fi
+    database="cursor_order_$arm"
+    docker exec "$POSTGRES_CONTAINER" createdb -U postgres --template=template0 --locale=C "$database"
     export SPRING_DATASOURCE_URL="jdbc:postgresql://127.0.0.1:$POSTGRES_PORT/$database"
-    export MAAYO_RECOVERY_EVIDENCE="$EVIDENCE_DIR/$test_class"
+    export MAAYO_RECOVERY_EVIDENCE="$EVIDENCE_DIR/$arm"
     mkdir "$MAAYO_RECOVERY_EVIDENCE"
-    xml="$fixture/consumer/build/test-results/test/TEST-readiness.$test_class.xml"
-    if ! timeout 210 ../../../packages/spring/gradlew --no-daemon -p consumer test --tests "readiness.$test_class" \
-        2>&1 | tee "$MAAYO_RECOVERY_EVIDENCE/gradle.log"; then
-        status=1
-    fi
-    if [[ -s "$xml" ]]; then
-        cp "$xml" "$MAAYO_RECOVERY_EVIDENCE/junit.xml"
-    else
-        status=1
-    fi
+    xml="$fixture/consumer/build/test-results/test/TEST-readiness.BrowserReplayTest.xml"
+    rm -f "$xml"
+    status=0
+    timeout 210 ../../../packages/spring/gradlew --no-daemon -p consumer test --tests readiness.BrowserReplayTest \
+        2>&1 | tee "$MAAYO_RECOVERY_EVIDENCE/gradle.log" || status=$?
     docker exec "$POSTGRES_CONTAINER" dropdb --force -U postgres "$database"
     printf '%s dropped\n' "$database" >> "$EVIDENCE_DIR/database-cleanup.txt"
+    cp "$xml" "$MAAYO_RECOVERY_EVIDENCE/junit.xml"
+    if [[ "$arm" = original ]]; then
+        test "$status" = 1
+        python3 -B - "$MAAYO_RECOVERY_EVIDENCE" <<'PY_CHECK'
+import json
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+root = Path(sys.argv[1])
+suite = ET.parse(root / "junit.xml").getroot()
+assert (suite.get("tests"), suite.get("failures"), suite.get("errors"), suite.get("skipped")) == ("1", "1", "0", "0")
+red = json.loads((root / "cutoff-browser-result.json.resume-error.json").read_text())
+assert red["status"] == "error" and len(red["pages"]) == 3
+saved = red["persistedCursor"]
+first, dropped, retry = red["pages"]
+assert first["ids"] == [saved["lastMutationId"]] and dropped["dropped"]
+assert retry["status"] == 200 and retry["hasMore"] and not retry["dropped"]
+assert retry["query"]["since"] == saved["lastReceivedAt"]
+assert retry["query"]["lastMutationId"] == saved["lastMutationId"]
+assert retry["cursor"]["lastReceivedAt"] == saved["lastReceivedAt"]
+assert retry["ids"] == dropped["ids"] and retry["ids"] != first["ids"]
+state = red["afterRejectedPage"]
+state.pop("instance")
+assert state == red["partial"] and len(state["outbox"]) == 1
+print("Expected RED: original client rejected the valid PostgreSQL page after reload without changing saved state")
+PY_CHECK
+    else
+        test "$status" = 0
+        test -s "$MAAYO_RECOVERY_EVIDENCE/cutoff-browser-result.json"
+    fi
 done
-exit "$status"

@@ -15,6 +15,7 @@ import {
   SyncHttpError,
   type ApplyMutationHook,
   type ApplyOutcome,
+  type ReplayContinuation,
 } from './pull';
 import { TabCoordinator } from './leader';
 import { fetchWithTimeout } from './transport';
@@ -495,17 +496,19 @@ export class SyncEngine {
     const prepared = await this._prepareTarget(target);
     if (!prepared) return;
     await this._installCheckpointIfUseful(channel, headers, signal, 'fresh', prepared);
+    const continuation: ReplayContinuation = { visitedIds: new Set() };
     let hasMore = true;
     let recovered = false;
     while (hasMore && !this._evicting.has(channel)) {
       try {
-        const result = await this._pullOnePage(channel, headers, signal, prepared);
+        const result = await this._pullOnePage(channel, headers, signal, prepared, continuation);
         hasMore = result.hasMore;
       } catch (error) {
         if (!(error instanceof CheckpointRequiredError) || error.channel !== channel
           || !this.config.checkpoint || recovered || this._evicting.has(channel)) throw error;
         recovered = true;
         await this._installCheckpointIfUseful(channel, headers, signal, 'required', prepared);
+        continuation.visitedIds.clear();
       }
     }
     if (descriptor && this.workingSets.prefetchable().some((item) => item.id === descriptor.id)) {
@@ -518,6 +521,7 @@ export class SyncEngine {
     headers: Record<string, string>,
     signal: AbortSignal,
     prepared: PreparedTarget,
+    continuation: ReplayContinuation,
   ): ReturnType<typeof pull> {
     const start = performance.now();
     this._emitTelemetry({ phase: 'pull', channel, status: 'start' });
@@ -531,6 +535,7 @@ export class SyncEngine {
         softDelete: this.config.softDelete,
         applyMutation: this.config.applyMutation,
         checkpointMetaTable: this.config.checkpoint?.metaTable,
+        continuation,
         onApplied: this.config.onApplied,
         expectedGeneration: prepared.generation,
         projection: prepared.projectionKey === undefined ? undefined : {
