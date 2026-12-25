@@ -102,7 +102,8 @@ class BrowserReplayTest {
         assertInstanceOf(CreditAuthorizer.class, authorizer);
         var database = jdbc.queryForObject("select version()", String.class);
         assertTrue(database.startsWith("PostgreSQL "));
-        assertEquals("C", jdbc.queryForObject("show lc_collate", String.class));
+        assertEquals("C", jdbc.queryForObject(
+                "select datcollate from pg_catalog.pg_database where datname = current_database()", String.class));
         System.out.println(database);
 
         var batch = json.createArrayNode();
