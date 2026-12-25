@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+case "${1:-pair}" in
+    pair) directions=(upgrade rollback) ;;
+    fallback) directions=(fallback) ;;
+    *) printf '%s\n' 'Expected pair or fallback' >&2; exit 2 ;;
+esac
+
 fixture="$(cd -- "$(dirname -- "$0")" && pwd)"
 source_sha=751e0d9776ad8bb85f5e6c21d4f4fefc2d2524b8
 npm="$INPUT_DIR/maayo-npm-$source_sha"
@@ -49,7 +55,7 @@ tar -xOf "$scratch/dexie-4.4.3.tgz" package/dist/dexie.mjs > assets/new/dexie.js
 
 export SPRING_DATASOURCE_USERNAME=postgres SPRING_DATASOURCE_PASSWORD=fixture
 status=0
-for direction in upgrade rollback; do
+for direction in "${directions[@]}"; do
     database="browser_$direction"
     docker exec "$POSTGRES_CONTAINER" createdb -U postgres "$database"
     export SPRING_DATASOURCE_URL="jdbc:postgresql://127.0.0.1:$POSTGRES_PORT/$database"
@@ -57,7 +63,9 @@ for direction in upgrade rollback; do
     mkdir "$MAAYO_BROWSER_EVIDENCE_DIR"
     MAAYO_BROWSER_ROLLBACK=0
     if [[ "$direction" = rollback ]]; then MAAYO_BROWSER_ROLLBACK=1; fi
-    export MAAYO_BROWSER_ROLLBACK
+    MAAYO_BROWSER_ABORT_UPGRADE=0
+    if [[ "$direction" = fallback ]]; then MAAYO_BROWSER_ABORT_UPGRADE=1; fi
+    export MAAYO_BROWSER_ROLLBACK MAAYO_BROWSER_ABORT_UPGRADE
     rm -f consumer/build/test-results/test/TEST-readiness.BrowserUpgradeTest.xml
     if ! timeout 240 ../../../packages/spring/gradlew --no-daemon -p consumer test \
         --tests readiness.BrowserUpgradeTest 2>&1 | tee "$MAAYO_BROWSER_EVIDENCE_DIR/gradle.log"; then

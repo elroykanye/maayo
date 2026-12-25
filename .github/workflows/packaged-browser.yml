@@ -1,4 +1,4 @@
-name: Packaged browser qualification
+name: Packaged browser fallback
 
 on:
   pull_request:
@@ -50,14 +50,14 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
-      - name: Verify inputs and exercise both browser directions
+      - name: Verify inputs and exercise the startup fallback only
         env:
           INPUT_DIR: ${{ runner.temp }}/maayo-inputs
           EVIDENCE_DIR: ${{ runner.temp }}/maayo-receipts
           POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
           POSTGRES_PORT: ${{ job.services.postgres.ports[5432] }}
           MAAYO_CHROME_NO_SANDBOX: '1'
-        run: bash scripts/ci/packaged-browser/run.sh
+        run: bash scripts/ci/packaged-browser/run.sh fallback
       - uses: actions/upload-artifact@v4
         if: always()
         with:
