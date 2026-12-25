@@ -1,8 +1,8 @@
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runPnpm } from './pnpm-cli.mjs';
 
@@ -114,6 +114,14 @@ try {
     cwd: consumerDir,
     stdio: 'inherit',
   });
+
+  const artifactDir = process.env.MAAYO_PACKED_ARTIFACT_DIR;
+  if (artifactDir) {
+    mkdirSync(artifactDir);
+    for (const tarball of tarballs) {
+      copyFileSync(tarball, join(artifactDir, basename(tarball)));
+    }
+  }
 
   console.log(`Verified CommonJS and ESM consumers for ${packageNames.length} packed packages.`);
 } finally {

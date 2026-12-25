@@ -5,11 +5,21 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test-js:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify checkout identity
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
       - uses: pnpm/action-setup@v4
         with:
           version: latest
@@ -22,6 +32,8 @@ jobs:
       - run: pnpm test
       - run: pnpm build
       - run: pnpm test:pack
+        env:
+          MAAYO_PACKED_ARTIFACT_DIR: ${{ github.event_name == 'pull_request' && format('{0}/maayo-npm', runner.temp) || '' }}
       - name: Recover from a stalled snapshot response in Chromium
         run: pnpm benchmark:snapshot-browser
         env:
@@ -37,6 +49,20 @@ jobs:
         run: pnpm --filter @maayo/offline-notes test:browser
         env:
           MAAYO_CHROME_NO_SANDBOX: '1'
+
+      - name: Record npm artifact identity
+        if: github.event_name == 'pull_request'
+        working-directory: ${{ runner.temp }}/maayo-npm
+        run: |
+          test "$(find . -maxdepth 1 -name '*.tgz' -type f | wc -l)" -eq 6
+          git -C "$GITHUB_WORKSPACE" rev-parse HEAD > SOURCE_SHA
+          sha256sum SOURCE_SHA *.tgz > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'pull_request'
+        with:
+          name: maayo-npm-${{ github.event.pull_request.head.sha }}
+          path: ${{ runner.temp }}/maayo-npm
+          if-no-files-found: error
 
   test-spring:
     runs-on: ubuntu-24.04
@@ -55,6 +81,13 @@ jobs:
           --health-retries 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Verify checkout identity
+        env:
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
       - uses: actions/setup-java@v4
         with:
           java-version: 17
@@ -79,3 +112,26 @@ jobs:
         working-directory: packages/spring
         env:
           MAAYO_CHROME_NO_SANDBOX: '1'
+      - name: Assemble Spring Maven artifacts
+        if: github.event_name == 'pull_request'
+        working-directory: packages/spring
+        run: |
+          ./gradlew jar generatePomFileForMavenPublication generateMetadataFileForMavenPublication
+          version="$(sed -n 's/^version=//p' gradle.properties)"
+          test -n "$version"
+          name="maayo-spring-$version"
+          output="$RUNNER_TEMP/maayo-maven"
+          repository_path="dev/maayo/maayo-spring/$version"
+          mkdir -p "$output/$repository_path"
+          cp "build/libs/$name.jar" "$output/$repository_path/$name.jar"
+          cp build/publications/maven/pom-default.xml "$output/$repository_path/$name.pom"
+          cp build/publications/maven/module.json "$output/$repository_path/$name.module"
+          git rev-parse HEAD > "$output/SOURCE_SHA"
+          cd "$output"
+          sha256sum SOURCE_SHA "$repository_path/$name".{jar,pom,module} > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'pull_request'
+        with:
+          name: maayo-maven-${{ github.event.pull_request.head.sha }}
+          path: ${{ runner.temp }}/maayo-maven
+          if-no-files-found: error
