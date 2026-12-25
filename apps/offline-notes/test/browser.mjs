@@ -96,8 +96,13 @@ try {
   `);
   await page.waitFor("document.querySelector('#queued').textContent === '1' && document.querySelector('#notes').innerText.includes('Trail report')",
     'Offline create was not queued');
+  // The outbox live query can render the new note before the composer finishes saving.
+  await page.waitFor("!document.querySelector('#save').disabled", 'Composer did not finish the offline create');
   await page.evaluate(`
     document.querySelector('button[aria-label="Edit Trail report"]').click();
+    if (document.querySelector('#compose-heading').textContent !== 'Edit note') {
+      throw new Error('Composer did not enter edit mode');
+    }
     document.querySelector('#body').value = 'Updated while offline';
     document.querySelector('#compose').requestSubmit();
   `);
